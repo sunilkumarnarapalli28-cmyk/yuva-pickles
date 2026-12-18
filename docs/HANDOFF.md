@@ -8,7 +8,7 @@ These are the honest open items. The code expects them, but they are not in the 
 
 | Gap | Impact | What to do |
 | --- | --- | --- |
-| `scripts/india-orders.gs` (Google Apps Script) does not exist. It was not in the uploaded folder either. `worker/sheets.ts` calls it. | The Worker cannot write to or read from the Sheet, so no order can be "saved". The site correctly refuses to show "saved" in that case. | Write the Apps Script web app (contract in section 6) and deploy it. Until then, keep `NEXT_PUBLIC_ORDERS_ENABLED` off. |
+| `scripts/india-orders.gs` (Google Apps Script) is now written but has not been deployed or run against the real Sheet. It was only tested against an in-memory mock of the Sheet services. | Until it is deployed, the Worker cannot write to or read from the Sheet, and the site correctly refuses to show "saved". | Deploy it (section 5.2), try one order on a test copy of the Sheet, then switch `NEXT_PUBLIC_ORDERS_ENABLED` on. |
 | `docs/SETUP.md` is referenced by code comments (`worker/env.ts`, `config/shipping.ts`, `config/integrations.ts`, `lib/notifications.ts`) but did not exist. | Dead references only. | Section 5 of this file is the setup guide. Either rename this file or update those four comments. |
 | No owner screen exists in `app/`. The Worker has owner-only routes under `/api/owner/*`, but nothing in `app/`, `components/`, `lib/`, or `config/` calls them. The comment in `worker/env.ts` mentions `/owner`. | Sunil cannot enter delivery charges, cargo charges, payment links, or arrival dates from the site. | Either build an `/owner` page against the routes in section 4, or have Sunil edit the Sheet directly (the Apps Script can trigger the Worker). |
 | A private Delivery Update Google Form was not built. | The only delivery-update path is the (unbuilt) owner screen or a Sheet-triggered call. | Pick one: owner screen (recommended) or Form plus Apps Script. |
@@ -100,11 +100,19 @@ Do these in order. Use a test copy of the Sheet and test Forms first.
 3. Leave Total columns as formulas (subtotal plus delivery or cargo). The Worker never writes them.
 4. Verify All Orders and Monthly Summary key on order reference and count by order date, with collections by verified paid date. Payment reports, custom requests, and delivery updates must not be counted as extra sales.
 
-### 5.2 Apps Script web app (needs writing, see section 1)
-1. In the Sheet, open Extensions > Apps Script. Add the script from `scripts/india-orders.gs`.
-2. Script property `SHEETS_WEBHOOK_SECRET` = a long random string.
-3. Deploy as Web app, execute as Sunil, access "Anyone". The secret is the protection.
-4. Copy the deployment URL. That is `SHEETS_WEBHOOK_URL`.
+### 5.2 Apps Script web app (`scripts/india-orders.gs`)
+1. In the Sheet, open Extensions > Apps Script. Paste the whole of `scripts/india-orders.gs` over `Code.gs`.
+2. Run `generateSecret` once and approve permissions. It stores the script property `SHEETS_WEBHOOK_SECRET` and prints the value in the execution log. Copy it. That is `SHEETS_WEBHOOK_SECRET` for the Worker.
+3. Run `setupSheet` once. It creates the Notification Log tab and adds any missing Sunil-only columns (Delivery charge, Status, Expected arrival, Tracking link, Internal notes, and the international equivalents). It never adds a Total column. Keep Total as your own formula.
+4. Deploy as Web app, execute as Sunil, access "Anyone". The secret is the protection.
+5. Copy the deployment URL. That is `SHEETS_WEBHOOK_URL`. After later edits, use Manage deployments > Edit > New version so the URL does not change.
+
+Notes on how the script behaves:
+- Columns are found by header text in row 1, so they can be reordered. Form response headers on International Orders (Timestamp, WhatsApp number..., Reference, Cart summary, Product subtotal) are recognised.
+- Order rows are looked up by reference, so repeated saves never create a second row. If the row above has a Total formula, it is copied down to the new row.
+- `updateOrder` only writes Sunil-only columns and checks status values against the lists in `config/sheets.ts` (kept in sync inside the script).
+- All customer text is stored as plain text, so something like `=HYPERLINK(...)` typed in a form cannot run as a formula.
+- Not covered: the Payment Reported form does not change the Status column by itself. Sunil sets "Payment reported" and "Paid" in the Sheet.
 
 ### 5.3 Google Forms (three, all created under Sunil's account)
 1. International Order form: fields name, WhatsApp number with country code, email, country, full delivery address, plus short-answer fields for reference, cart summary, subtotal. Link responses to the Sheet, then map the responses into International Orders by reference without duplicating rows.
