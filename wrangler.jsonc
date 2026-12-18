@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "yuva-pickels",
+  "name": "yuva-pickles",
   "main": "worker.ts",
   "compatibility_date": "2026-01-01",
   "assets": {
@@ -10,6 +10,6 @@
     "run_worker_first": ["/api/*"]
   },
   "vars": {
-    "SITE_URL": "https://yuva-pickels.yuvapickles.workers.dev"
+    "SITE_URL": "https://yuva-pickles.yuvapickles.workers.dev"
   }
 }
