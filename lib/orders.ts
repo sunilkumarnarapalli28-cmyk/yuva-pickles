@@ -1,4 +1,5 @@
 import type { ResolvedLine, Totals } from './pricing'
+import type { DeliveryService } from './shipping'
 
 export type Region = 'india' | 'international'
 
@@ -43,22 +44,23 @@ export interface OrderRecord {
   originalSubtotal: number
   subtotal: number
   discountTotal: number
-  /** null = not yet confirmed by Sunil. */
+  deliveryService?: DeliveryService
+  /** Null until the delivery charge is confirmed. */
   deliveryCharge: number | null
-  /** null until the delivery charge is confirmed. */
+  /** Null until the delivery charge is confirmed. */
   total: number | null
   status: string
 }
 
-/** 'sent' = the server confirmed the Sheet write. 'handoff' = continue in the international Google Form. */
+/** A sent order has been saved to the Sheet. A handoff continues in Google Forms. */
 export type SubmitMode = 'draft' | 'sent' | 'failed' | 'handoff'
 
 export interface StoredOrder {
   order: OrderRecord
   submit: { mode: SubmitMode; message?: string }
-  /** International: prefilled Google Form link (no personal details in it). */
+  /** Prefilled international Google Form link. */
   handoffUrl?: string
-  /** True when the order came from Buy Now, so the cart is left untouched. */
+  /** Whether this order came from Buy Now. */
   buyNow?: boolean
 }
 
@@ -66,11 +68,15 @@ const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
 
 export function newReference(region: Region): string {
   const now = new Date()
-  const d = `${String(now.getFullYear()).slice(2)}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`
+  const year = String(now.getFullYear()).slice(2)
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
   const bytes = new Uint8Array(4)
+
   crypto.getRandomValues(bytes)
-  const suffix = Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join('')
-  return `YUVA-${region === 'india' ? 'IN' : 'INTL'}-${d}-${suffix}`
+
+  const suffix = Array.from(bytes, (byte) => ALPHABET[byte % ALPHABET.length]).join('')
+  return `YUVA-${region === 'india' ? 'IN' : 'INTL'}-${year}${month}${day}-${suffix}`
 }
 
 export const REFERENCE_PATTERN = /^YUVA-(IN|INTL)-\d{6}-[A-Z0-9]{4,8}$/
@@ -81,29 +87,32 @@ export function buildOrder(args: {
   lines: ResolvedLine[]
   totals: Totals
   deliveryCharge: number | null
-  /** Reuse the same reference on a retry so the server can prevent duplicate rows. */
+  deliveryService?: DeliveryService
+  /** Use the same reference when retrying an order. */
   reference?: string
 }): OrderRecord {
-  const { region, customer, lines, totals, deliveryCharge } = args
-  const active = lines.filter((l) => !l.unavailable)
+  const { region, customer, lines, totals, deliveryCharge, deliveryService } = args
+  const activeLines = lines.filter((line) => !line.unavailable)
   const charge = region === 'india' ? deliveryCharge : null
+
   return {
     reference: args.reference ?? newReference(region),
     region,
     createdAt: new Date().toISOString(),
     customer: { ...customer, country: region === 'india' ? 'India' : customer.country },
-    lines: active.map((l) => ({
-      name: l.product.name,
-      size: l.size.label,
-      qty: l.qty,
-      unitOriginal: l.unitOriginal,
-      unitFinal: l.unitFinal,
-      lineTotal: l.lineFinal,
-      note: l.note.trim(),
+    lines: activeLines.map((line) => ({
+      name: line.product.name,
+      size: line.size.label,
+      qty: line.qty,
+      unitOriginal: line.unitOriginal,
+      unitFinal: line.unitFinal,
+      lineTotal: line.lineFinal,
+      note: line.note.trim(),
     })),
     originalSubtotal: totals.originalSubtotal,
     subtotal: totals.subtotal,
     discountTotal: totals.savings,
+    deliveryService: region === 'india' ? deliveryService : undefined,
     deliveryCharge: charge,
     total: charge === null ? null : totals.subtotal + charge,
     status:
@@ -117,9 +126,8 @@ export function buildOrder(args: {
 
 export function itemsSummary(order: OrderRecord): string {
   return order.lines
-    .map(
-      (l) =>
-        `${l.qty} x ${l.name} (${l.size})${l.note ? ` [Note: ${l.note}]` : ''}`,
+    .map((line) =>
+      `${line.qty} x ${line.name} (${line.size})${line.note ? ` [Note: ${line.note}]` : ''}`,
     )
     .join('; ')
 }

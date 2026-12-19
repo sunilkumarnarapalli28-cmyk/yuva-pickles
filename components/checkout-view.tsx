@@ -14,7 +14,7 @@ import { useCheckout } from '@/components/checkout-provider'
 import { OrderTotals } from '@/components/order-totals'
 import { inr } from '@/lib/pricing'
 import { buildOrder, newReference, type CustomerDetails, type Region } from '@/lib/orders'
-import { manualDeliveryCharge } from '@/lib/shipping'
+import { deliveryServices, manualDeliveryCharge, type DeliveryService } from '@/lib/shipping'
 import { internationalFormUrl, submitIndiaOrder } from '@/lib/submit'
 import { indianStates, isPincode, validateIndiaDetails } from '@/lib/validation'
 import { countries } from '@/lib/countries'
@@ -39,13 +39,14 @@ function validate(region: Region, details: CustomerDetails): Errors {
 interface RateResponse {
   ok: boolean
   charge: number | null
+  options?: Record<DeliveryService, { charge: number | null }>
 }
 
 const rateFetcher = async ([url, pin, items]: [string, string, unknown]): Promise<RateResponse> => {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pin, items }),
+    body: JSON.stringify({ pin, items, includeOptions: true }),
   })
 
   if (!response.ok) throw new Error('Could not get a delivery quote')
@@ -67,7 +68,12 @@ export function CheckoutView() {
   const [step, setStep] = useState<'details' | 'review'>('details')
   const [errors, setErrors] = useState<Errors>({})
   const [submitting, setSubmitting] = useState(false)
-  const [serverQuote, setServerQuote] = useState<{ pin: string; charge: number | null } | null>(null)
+  const [deliveryService, setDeliveryService] = useState<DeliveryService>('surface')
+  const [serverQuote, setServerQuote] = useState<{
+    key: string
+    service: DeliveryService
+    charge: number | null
+  } | null>(null)
   const referenceRef = useRef<string | null>(null)
 
   const pin = details.postal.trim()
@@ -79,19 +85,30 @@ export function CheckoutView() {
     note: line.note.trim(),
   }))
 
-  const live = integrations.shippingRates.enabled && region === 'india' && isPincode(pin) && items.length > 0
+  const live =
+    integrations.shippingRates.enabled && region === 'india' && isPincode(pin) && items.length > 0
   const rate = useSWR(live ? [integrations.shippingRates.endpoint, pin, items] : null, rateFetcher, {
     revalidateOnFocus: false,
     shouldRetryOnError: false,
   })
   const checkingRate = live && !rate.data && !rate.error
 
+  const quoteKey = JSON.stringify([pin, items])
+  const updatedQuote = serverQuote?.key === quoteKey ? serverQuote : null
+  const surface = rate.data?.options?.surface.charge ?? rate.data?.charge ?? null
+  const express = rate.data?.options?.express.charge ?? null
+  const charges = {
+    surface: updatedQuote?.service === 'surface' ? updatedQuote.charge : surface,
+    express: updatedQuote?.service === 'express' ? updatedQuote.charge : express,
+  }
+
   let delivery: number | null | undefined
   if (region !== 'india') delivery = undefined
-  else if (serverQuote && serverQuote.pin === pin) delivery = serverQuote.charge
-  else if (live) delivery = rate.data?.charge ?? null
+  else if (live) delivery = charges[deliveryService]
+  else if (deliveryService === 'express') delivery = null
   else delivery = manualDeliveryCharge(totals)
 
+  const expressUnavailable = region === 'india' && deliveryService === 'express' && delivery === null
   const hasUnavailable = lines.some((line) => line.unavailable)
 
   if (!ready || !checkoutReady) {
@@ -161,12 +178,17 @@ export function CheckoutView() {
       customer: details,
       items,
       expectedDelivery: deliveryCharge,
+      deliveryService,
     })
 
     setSubmitting(false)
 
     if (result.quoteChanged) {
-      setServerQuote({ pin, charge: result.quoteChanged.deliveryCharge })
+      setServerQuote({
+        key: quoteKey,
+        service: deliveryService,
+        charge: result.quoteChanged.deliveryCharge,
+      })
       toast.error(result.message ?? 'The delivery charge changed. Please review it and try again.')
       return
     }
@@ -182,6 +204,7 @@ export function CheckoutView() {
       lines,
       totals,
       deliveryCharge,
+      deliveryService,
       reference,
     })
 
@@ -275,6 +298,7 @@ export function CheckoutView() {
                   setCountry(event.target.value)
                   setErrors({})
                   setServerQuote(null)
+                  setDeliveryService('surface')
                   referenceRef.current = null
                 }}
                 className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
@@ -368,7 +392,9 @@ export function CheckoutView() {
             <section aria-labelledby="review-address" className="rounded-xl border bg-card p-4">
               <div className="mb-3 flex items-center justify-between">
                 <h2 id="review-address" className="font-display text-xl font-semibold">Delivery details</h2>
-                <Button variant="link" onClick={() => setStep('details')}>Edit details</Button>
+                <Button variant="link" onClick={() => setStep('details')} disabled={submitting}>
+                  Edit details
+                </Button>
               </div>
               <address className="text-sm not-italic leading-relaxed">
                 <strong>{details.name}</strong><br />
@@ -393,7 +419,7 @@ export function CheckoutView() {
                 size="lg"
                 className="h-12 flex-1 text-base"
                 onClick={place}
-                disabled={submitting || totals.count === 0 || checkingRate}
+                disabled={submitting || totals.count === 0 || checkingRate || expressUnavailable}
               >
                 {(submitting || checkingRate) && <Loader2Icon className="animate-spin" />}
                 {checkingRate
@@ -418,19 +444,51 @@ export function CheckoutView() {
               </li>
             ))}
           </ul>
+
+          {region === 'india' && ((live && rate.data) || deliveryService === 'express') && (
+            <fieldset className="mb-4 grid gap-2 rounded-lg border p-3" disabled={submitting}>
+              <legend className="px-1 text-sm font-semibold">Delivery speed</legend>
+              {(Object.keys(deliveryServices) as DeliveryService[]).map((service) => {
+                const charge = charges[service]
+
+                return (
+                  <label key={service} className="flex items-center justify-between gap-3 text-sm">
+                    <span className="flex items-center gap-2">
+                      <input
+                        type="radio"
+                        name="delivery-service"
+                        value={service}
+                        checked={deliveryService === service}
+                        disabled={service === 'express' && charge === null}
+                        onChange={() => setDeliveryService(service)}
+                      />
+                      {deliveryServices[service]}
+                    </span>
+                    <span>{charge === null ? 'Unavailable' : inr(charge)}</span>
+                  </label>
+                )
+              })}
+            </fieldset>
+          )}
+
           <OrderTotals totals={totals} delivery={delivery} showTotal />
+
           {checkingRate && (
             <p className="mt-3 text-xs text-muted-foreground">
               Checking the delivery charge for PIN {pin}...
             </p>
           )}
+
           {region === 'india' && !checkingRate && delivery === null && (
             <p className="mt-3 text-xs text-muted-foreground">
-              {isPincode(pin)
-                ? 'A delivery quote is unavailable for this PIN. Payment requires a confirmed total.'
-                : 'Enter your six-digit PIN to check the delivery charge.'}
+              {expressUnavailable
+                ? 'Express is unavailable for this order. Choose Surface Shipping to continue.'
+                : isPincode(pin)
+                  ? 'A delivery quote is unavailable for this PIN. Payment requires a confirmed total.'
+                  : 'Enter your six-digit PIN to check the delivery charge.'}
             </p>
           )}
+
           {region === 'international' && (
             <p className="mt-3 rounded-lg bg-secondary/60 p-3 text-sm">
               We&apos;ll confirm the cargo delivery charge and send your full total and payment link on WhatsApp.

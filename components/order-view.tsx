@@ -9,8 +9,9 @@ import { useCheckout } from '@/components/checkout-provider'
 import { NotificationPreview } from '@/components/notification-preview'
 import { integrations, isPaymentFormReady, isUpiReady } from '@/config/integrations'
 import { whatsappUrl } from '@/config/site'
-import { inr } from '@/lib/pricing'
 import { orderReceived, toNotifyOrder } from '@/lib/notifications'
+import { inr } from '@/lib/pricing'
+import { deliveryServices } from '@/lib/shipping'
 import { paymentReportedUrl } from '@/lib/submit'
 
 export function OrderView() {
@@ -36,6 +37,12 @@ export function OrderView() {
   const { order, submit, handoffUrl } = lastOrder
   const draft = submit.mode === 'draft'
   const intl = order.region === 'international'
+  const deliveryLabel = intl
+    ? 'Cargo delivery'
+    : order.deliveryService
+      ? deliveryServices[order.deliveryService]
+      : 'Delivery'
+
   const payable = !intl && submit.mode === 'sent' && order.total !== null
   const upi = integrations.upi
   const upiReady = isUpiReady()
@@ -96,7 +103,7 @@ export function OrderView() {
             <dd className="font-semibold">{inr(order.subtotal)}</dd>
           </div>
           <div className="flex justify-between">
-            <dt>{intl ? 'Cargo delivery' : 'Delivery'}</dt>
+            <dt>{deliveryLabel}</dt>
             <dd className="font-semibold">
               {order.deliveryCharge === null
                 ? (intl ? 'To be confirmed' : 'Pending')
