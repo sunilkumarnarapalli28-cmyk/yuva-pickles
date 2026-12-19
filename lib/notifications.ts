@@ -11,7 +11,7 @@ import { itemsSummary, type OrderRecord } from './orders'
  * the approved template body; `whatsapp` is the same text rendered for preview.
  * SMS in India must also use a DLT-registered template (see docs/SETUP.md).
  */
-export type NotificationEvent = 'order-received' | 'delivery-confirmed' | 'international-quote' | 'expected-arrival'
+export type NotificationEvent = 'order-received' | 'delivery-confirmed' | 'international-quote' | 'expected-arrival' | 'india-arrival'
 
 export interface MessageTemplate {
   event: NotificationEvent
@@ -58,6 +58,8 @@ export const WHATSAPP_TEMPLATE_BODIES = {
     'Hi {{1}}, here is your final quote for YUVA order {{2}}.\nItem subtotal: {{3}}\nCargo delivery: {{4}}\nTotal: {{5}}\nPay securely here: {{6}}',
   'expected-arrival':
     'Hi {{1}}, your YUVA order {{2}} is on its way.\nItems: {{3}}\nOrder total: {{4}}\nExpected arrival: {{5}}\nTracking: {{6}}',
+  'india-arrival':
+    'Hi {{1}}, here is the delivery estimate for YUVA order {{2}}.\nItems: {{3}}\nItem subtotal: {{4}}\nDelivery: {{5}}\nTotal: {{6}}\nExpected arrival: {{7}}\nThank you for ordering from YUVA Homemade Pickles.',
 } as const
 
 function fill(template: string, params: string[]): string {
@@ -133,6 +135,26 @@ export function expectedArrival(o: NotifyOrder, arrival: string, tracking?: stri
     sms: `YUVA: Order ${o.reference} (${totalText(o)}) expected arrival: ${arrival}.${tracking ? ` Track: ${tracking}` : ''}`,
     waParams,
     smsVars: [o.reference, arrival, tracking || '-'],
+  }
+}
+
+export function indiaArrival(
+  order: { name: string; reference: string; items: string; subtotal: number; expectedArrival: string },
+  deliveryCharge: number,
+  total: number,
+): MessageTemplate {
+  const { name, reference, items, subtotal, expectedArrival } = order
+  const waParams = [firstName(name), reference, items, inr(subtotal), inr(deliveryCharge), inr(total), expectedArrival]
+  const smsVars = [reference, String(subtotal), String(deliveryCharge), String(total), expectedArrival]
+
+  return {
+    event: 'india-arrival',
+    title: 'India delivery estimate',
+    trigger: 'Sent after Sunil enters the expected arrival date in India Orders.',
+    whatsapp: fill(WHATSAPP_TEMPLATE_BODIES['india-arrival'], waParams),
+    sms: `YUVA order ${reference}: Items Rs ${subtotal}, delivery Rs ${deliveryCharge}, total Rs ${total}. Expected arrival: ${expectedArrival}.`,
+    waParams,
+    smsVars,
   }
 }
 

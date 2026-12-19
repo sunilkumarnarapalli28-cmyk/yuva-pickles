@@ -32,12 +32,14 @@ export interface Env {
   WHATSAPP_TEMPLATE_DELIVERY_CONFIRMED?: string
   WHATSAPP_TEMPLATE_INTERNATIONAL_QUOTE?: string
   WHATSAPP_TEMPLATE_EXPECTED_ARRIVAL?: string
+  WHATSAPP_TEMPLATE_INDIA_ARRIVAL?: string
 
   /** SMS through MSG91 flow templates (DLT-registered for India). */
   MSG91_AUTH_KEY?: string
   MSG91_TEMPLATE_DELIVERY_CONFIRMED?: string
   MSG91_TEMPLATE_INTERNATIONAL_QUOTE?: string
   MSG91_TEMPLATE_EXPECTED_ARRIVAL?: string
+  MSG91_TEMPLATE_INDIA_ARRIVAL?: string
 }
 
 export const sheetConfigured = (env: Env) => Boolean(env.SHEETS_WEBHOOK_URL && env.SHEETS_WEBHOOK_SECRET)
