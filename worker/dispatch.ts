@@ -1,9 +1,10 @@
 import type { Env } from './env'
-import { sha256Hex } from './http'
+import { fail, json, readJson, sha256Hex } from './http'
 import { sendSms, sendWhatsApp, type ChannelResult } from './notify'
 import { sheetCall, type NotificationLogRow, type SheetOrder } from './sheets'
 import {
   expectedArrival,
+  indiaArrival,
   internationalQuote,
   type MessageTemplate,
   type NotificationEvent,
@@ -29,6 +30,7 @@ export function toNotifyOrder(order: SheetOrder): NotifyOrder {
 
 function recipient(order: SheetOrder): string | null {
   const phone = order.phone.trim()
+  if (order.region === 'india') return providerNumber('india', phone)
   const withCountryCode = phone.startsWith('+') ? phone : `+${phone.replace(/\D/g, '')}`
   return providerNumber('international', withCountryCode)
 }
@@ -37,6 +39,18 @@ export function buildMessage(
   event: Sendable,
   order: SheetOrder,
 ): { template: MessageTemplate; parts: string[] } | { error: string } {
+  if (event === 'india-arrival') {
+    const { deliveryCharge, expectedArrival, subtotal, total } = order
+    if (order.region !== 'india' || !expectedArrival.trim() || deliveryCharge === null || total === null) {
+      return { error: 'Enter the arrival date and confirm the delivery charge first.' }
+    }
+
+    return {
+      template: indiaArrival(order, deliveryCharge, total),
+      parts: [expectedArrival, String(subtotal), String(deliveryCharge), String(total)],
+    }
+  }
+
   if (order.region !== 'international' || event === 'delivery-confirmed') {
     return { error: 'Customer notifications are available for international orders only.' }
   }
@@ -152,4 +166,32 @@ export async function dispatch(
   const allSent = delivered(whatsapp.status) && delivered(sms.status)
 
   return { state: allSent ? 'sent' : anySent ? 'partial' : 'failed', whatsapp, sms }
+}
+
+export async function handleIndiaArrival(request: Request, env: Env): Promise<Response> {
+  const body = await readJson(request, 2048)
+  const secret = env.SHEETS_WEBHOOK_SECRET
+  if (!secret || typeof body?.secret !== 'string' || await sha256Hex(body.secret) !== await sha256Hex(secret)) {
+    return fail('Unauthorized.', 401)
+  }
+
+  const { reference } = body
+  if (typeof reference !== 'string' || !/^YUVA-IN-\d{6}-[A-Z0-9]{4,8}$/.test(reference)) {
+    return fail('Invalid India order reference.')
+  }
+
+  const result = await sheetCall<{ found: boolean; order?: SheetOrder }>(env, 'getOrder', { reference })
+  if (!result.ok) return fail('Could not load that order.', 502)
+  const order = result.data.order
+  if (!result.data.found || order?.region !== 'india') return fail('Order not found.', 404)
+  if (['cancelled', 'delivered'].includes(order.status.trim().toLowerCase())) {
+    return json({ ok: true, skipped: true })
+  }
+
+  const message = buildMessage('india-arrival', order)
+  if ('error' in message) return fail(message.error, 422)
+
+  const notification = await dispatch(env, 'india-arrival', order)
+  if (notification.state === 'log-unavailable') return fail('Could not access the notification log.', 502)
+  return json({ ok: true, notification })
 }

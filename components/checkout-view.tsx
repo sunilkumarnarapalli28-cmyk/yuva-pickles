@@ -9,13 +9,14 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { Textarea } from '@/components/ui/textarea'
 import { useCart } from '@/components/cart-provider'
 import { useCheckout } from '@/components/checkout-provider'
 import { OrderTotals } from '@/components/order-totals'
 import { inr } from '@/lib/pricing'
 import { buildOrder, newReference, type CustomerDetails, type Region } from '@/lib/orders'
 import { deliveryServices, manualDeliveryCharge, type DeliveryService } from '@/lib/shipping'
-import { internationalFormUrl, submitIndiaOrder } from '@/lib/submit'
+import { submitIndiaOrder } from '@/lib/submit'
 import { indianStates, isPincode, validateIndiaDetails } from '@/lib/validation'
 import { countries } from '@/lib/countries'
 import { internationalMobile } from '@/lib/phone'
@@ -24,13 +25,54 @@ import { whatsappUrl } from '@/config/site'
 
 type Errors = Partial<Record<keyof CustomerDetails, string>>
 
+interface InternationalAttempt {
+  fingerprint: string
+  reference: string
+  trackingToken: string
+}
+
+const ATTEMPT_STORAGE = 'yuva-international-attempt-v1'
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function readInternationalAttempt(): InternationalAttempt | null {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(ATTEMPT_STORAGE) ?? 'null')
+    if (
+      /^[a-f0-9]{64}$/.test(saved?.fingerprint) &&
+      /^YUVA-INTL-\d{6}-[A-Z0-9]{4,8}$/.test(saved?.reference) &&
+      /^[a-f0-9]{64}$/.test(saved?.trackingToken)
+    ) {
+      return saved
+    }
+  } catch {
+    // Retry remains available in the current checkout.
+  }
+  return null
+}
+
+function saveInternationalAttempt(attempt: InternationalAttempt | null) {
+  try {
+    if (attempt) sessionStorage.setItem(ATTEMPT_STORAGE, JSON.stringify(attempt))
+    else sessionStorage.removeItem(ATTEMPT_STORAGE)
+  } catch {
+    // Retry remains available in the current checkout.
+  }
+}
+
 function validate(region: Region, details: CustomerDetails): Errors {
   if (region === 'india') return validateIndiaDetails(details)
 
   const errors: Errors = {}
   if (details.name.trim().length < 2) errors.name = 'Enter your full name'
-  if (!internationalMobile(details.phone)) errors.phone = 'Include the country code, e.g. +1 555 123 4567'
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(details.email.trim())) errors.email = 'Enter a valid email address'
+  if (!internationalMobile(details.phone)) {
+    errors.phone = 'Include the country code, e.g. +1 555 123 4567'
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(details.email.trim())) {
+    errors.email = 'Enter a valid email address'
+  }
   if (details.address.trim().length < 8) errors.address = 'Enter your full delivery address'
   if (details.city.trim().length < 2) errors.city = 'Enter your city'
   return errors
@@ -42,7 +84,7 @@ interface RateResponse {
   options?: Record<DeliveryService, { charge: number | null }>
 }
 
-const rateFetcher = async ([url, pin, items]: [string, string, unknown]): Promise<RateResponse> => {
+async function rateFetcher([url, pin, items]: [string, string, unknown]): Promise<RateResponse> {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -60,10 +102,13 @@ export function CheckoutView() {
     checkoutLines: lines,
     checkoutTotals: totals,
     isBuyNow,
+    updateBuyNow,
+    setNote,
     cancelBuyNow,
     finishCheckout,
   } = useCart()
-  const { region, details, setCountry, setField, setLastOrder, ready: checkoutReady } = useCheckout()
+  const { region, details, setCountry, setField, setLastOrder, ready: checkoutReady } =
+    useCheckout()
 
   const [step, setStep] = useState<'details' | 'review'>('details')
   const [errors, setErrors] = useState<Errors>({})
@@ -75,25 +120,32 @@ export function CheckoutView() {
     charge: number | null
   } | null>(null)
   const referenceRef = useRef<string | null>(null)
+  const internationalAttemptRef = useRef<InternationalAttempt | null>(null)
+  const internationalSubmitting = useRef(false)
+  const [whatsappConsent, setWhatsappConsent] = useState(false)
 
   const pin = details.postal.trim()
   const availableLines = lines.filter((line) => !line.unavailable)
-  const items = availableLines.map((line) => ({
+  const shippingItems = availableLines.map((line) => ({
     slug: line.product.slug,
     sizeId: line.size.id,
     qty: line.qty,
-    note: line.note.trim(),
   }))
 
   const live =
-    integrations.shippingRates.enabled && region === 'india' && isPincode(pin) && items.length > 0
-  const rate = useSWR(live ? [integrations.shippingRates.endpoint, pin, items] : null, rateFetcher, {
-    revalidateOnFocus: false,
-    shouldRetryOnError: false,
-  })
+    integrations.shippingRates.enabled &&
+    region === 'india' &&
+    isPincode(pin) &&
+    shippingItems.length > 0
+
+  const rate = useSWR(
+    live ? [integrations.shippingRates.endpoint, pin, shippingItems] : null,
+    rateFetcher,
+    { revalidateOnFocus: false, shouldRetryOnError: false },
+  )
   const checkingRate = live && !rate.data && !rate.error
 
-  const quoteKey = JSON.stringify([pin, items])
+  const quoteKey = JSON.stringify([pin, shippingItems])
   const updatedQuote = serverQuote?.key === quoteKey ? serverQuote : null
   const surface = rate.data?.options?.surface.charge ?? rate.data?.charge ?? null
   const express = rate.data?.options?.express.charge ?? null
@@ -102,8 +154,8 @@ export function CheckoutView() {
     express: updatedQuote?.service === 'express' ? updatedQuote.charge : express,
   }
 
-  let delivery: number | null | undefined
-  if (region !== 'india') delivery = undefined
+  let delivery: number | null
+  if (region !== 'india') delivery = null
   else if (live) delivery = charges[deliveryService]
   else if (deliveryService === 'express') delivery = null
   else delivery = manualDeliveryCharge(totals)
@@ -140,43 +192,103 @@ export function CheckoutView() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  const place = async () => {
-    setSubmitting(true)
-    referenceRef.current ??= newReference(region)
-    const reference = referenceRef.current
-    const deliveryCharge = region === 'india' ? (delivery ?? null) : null
-
-    if (region === 'international') {
-      const order = buildOrder({
-        region,
-        customer: details,
-        lines,
-        totals,
-        deliveryCharge: null,
-        reference,
-      })
-      const url = internationalFormUrl(order)
-
-      setSubmitting(false)
-      setLastOrder({
-        order,
-        submit: url
-          ? { mode: 'handoff' }
-          : {
-              mode: 'draft',
-              message: 'The international order form is not connected in this draft, so nothing was sent or saved.',
-            },
-        handoffUrl: url ?? undefined,
-        buyNow: isBuyNow,
-      })
-      router.push('/order/')
+  const placeInternational = async () => {
+    if (internationalSubmitting.current) return
+    if (!whatsappConsent) {
+      toast.error('Please agree to receive the quote on WhatsApp.')
+      document.getElementById('whatsapp-consent')?.focus()
       return
     }
+
+    internationalSubmitting.current = true
+    setSubmitting(true)
+    let placed = false
+
+    try {
+      const payload = {
+        customer: details,
+        items: availableLines.map((line, index) => ({
+          ...shippingItems[index],
+          note: line.note.trim(),
+        })),
+        whatsappConsent,
+      }
+      const input = new TextEncoder().encode(JSON.stringify(payload))
+      const fingerprint = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', input)))
+      const previous = internationalAttemptRef.current ?? readInternationalAttempt()
+      const attempt = previous?.fingerprint === fingerprint
+        ? previous
+        : {
+            fingerprint,
+            reference: newReference('international'),
+            trackingToken: hex(crypto.getRandomValues(new Uint8Array(32))),
+          }
+
+      internationalAttemptRef.current = attempt
+      saveInternationalAttempt(attempt)
+
+      const response = await fetch('/api/international/orders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          reference: attempt.reference,
+          trackingToken: attempt.trackingToken,
+        }),
+      })
+      const result = (await response.json().catch(() => null)) as {
+        ok?: boolean
+        error?: string
+        code?: string
+        tracking?: { reference: string }
+      } | null
+
+      if (!response.ok || !result?.ok || result.tracking?.reference !== attempt.reference) {
+        if (response.status === 409 && result?.code === 'reference_conflict') {
+          internationalAttemptRef.current = null
+          saveInternationalAttempt(null)
+        }
+        toast.error(result?.error ?? 'We could not confirm your request. Please try again.')
+        return
+      }
+
+      const fragment = new URLSearchParams({
+        ref: attempt.reference,
+        token: attempt.trackingToken,
+      })
+      placed = true
+      saveInternationalAttempt(null)
+      internationalAttemptRef.current = null
+      finishCheckout(isBuyNow)
+      router.replace(`/order/status/#${fragment.toString()}`)
+    } catch {
+      toast.error('We could not confirm your request. Please try again.')
+    } finally {
+      if (!placed) {
+        internationalSubmitting.current = false
+        setSubmitting(false)
+      }
+    }
+  }
+
+  const place = async () => {
+    if (region === 'international') {
+      await placeInternational()
+      return
+    }
+
+    setSubmitting(true)
+    referenceRef.current ??= newReference('india')
+    const reference = referenceRef.current
+    const deliveryCharge = delivery
 
     const result = await submitIndiaOrder({
       reference,
       customer: details,
-      items,
+      items: availableLines.map((line, index) => ({
+        ...shippingItems[index],
+        note: line.note.trim(),
+      })),
       expectedDelivery: deliveryCharge,
       deliveryService,
     })
@@ -299,6 +411,7 @@ export function CheckoutView() {
                   setErrors({})
                   setServerQuote(null)
                   setDeliveryService('surface')
+                  setWhatsappConsent(false)
                   referenceRef.current = null
                 }}
                 className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
@@ -363,6 +476,34 @@ export function CheckoutView() {
                 : field('postal', 'Postal code', { optional: true, autoComplete: 'postal-code' })}
             </fieldset>
 
+            {availableLines.length > 0 && (
+              <fieldset className="grid gap-4">
+                <legend className="mb-3 font-display text-xl font-semibold">
+                  Special requirements{' '}
+                  <span className="text-sm font-normal text-muted-foreground">(optional)</span>
+                </legend>
+                {availableLines.map((line) => (
+                  <div key={line.key} className="flex flex-col gap-1.5">
+                    <Label htmlFor={`checkout-note-${line.key}`}>
+                      {line.product.name} ({line.size.label})
+                    </Label>
+                    <Textarea
+                      id={`checkout-note-${line.key}`}
+                      value={line.note}
+                      maxLength={300}
+                      rows={2}
+                      placeholder="For example: less spicy or pack separately"
+                      onChange={(event) => {
+                        const note = event.target.value
+                        if (isBuyNow) updateBuyNow({ note })
+                        else setNote(line.key, note)
+                      }}
+                    />
+                  </div>
+                ))}
+              </fieldset>
+            )}
+
             <Button type="submit" size="lg" className="h-12 text-base">
               Review your order
             </Button>
@@ -400,10 +541,33 @@ export function CheckoutView() {
                 <strong>{details.name}</strong><br />
                 {details.phone} &middot; {details.email}<br />
                 {details.address}<br />
-                {details.city}{details.state ? `, ${details.state}` : ''}{details.postal ? ` ${details.postal}` : ''}<br />
+                {details.city}{details.state ? `, ${details.state}` : ''}
+                {details.postal ? ` ${details.postal}` : ''}<br />
                 {details.country}
               </address>
             </section>
+
+            {region === 'international' && (
+              <section className="flex flex-col gap-3 rounded-xl border bg-card p-4" aria-labelledby="quote-next-step">
+                <div>
+                  <h2 id="quote-next-step" className="font-display text-lg font-semibold">What happens next</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">
+                    Sunil will confirm the cargo charge and expected arrival. Save your private order link to check the quote before paying.
+                  </p>
+                </div>
+                <label htmlFor="whatsapp-consent" className="flex items-start gap-2.5 text-sm">
+                  <input
+                    id="whatsapp-consent"
+                    type="checkbox"
+                    checked={whatsappConsent}
+                    disabled={submitting}
+                    onChange={(event) => setWhatsappConsent(event.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>I agree to receive my order quote and payment instructions on WhatsApp.</span>
+                </label>
+              </section>
+            )}
 
             <div className="flex flex-col gap-2 sm:flex-row">
               <Button
@@ -422,11 +586,13 @@ export function CheckoutView() {
                 disabled={submitting || totals.count === 0 || checkingRate || expressUnavailable}
               >
                 {(submitting || checkingRate) && <Loader2Icon className="animate-spin" />}
-                {checkingRate
-                  ? 'Checking delivery charge...'
-                  : region === 'india'
-                    ? 'Submit order request'
-                    : 'Submit international request'}
+                {submitting
+                  ? 'Submitting...'
+                  : checkingRate
+                    ? 'Checking delivery charge...'
+                    : region === 'india'
+                      ? 'Submit order request'
+                      : 'Request shipping quote'}
               </Button>
             </div>
           </div>
@@ -450,7 +616,6 @@ export function CheckoutView() {
               <legend className="px-1 text-sm font-semibold">Delivery speed</legend>
               {(Object.keys(deliveryServices) as DeliveryService[]).map((service) => {
                 const charge = charges[service]
-
                 return (
                   <label key={service} className="flex items-center justify-between gap-3 text-sm">
                     <span className="flex items-center gap-2">
@@ -471,7 +636,12 @@ export function CheckoutView() {
             </fieldset>
           )}
 
-          <OrderTotals totals={totals} delivery={delivery} showTotal />
+          <OrderTotals
+            totals={totals}
+            delivery={delivery}
+            pendingLabel={region === 'international' ? 'Cargo quote pending' : undefined}
+            showTotal
+          />
 
           {checkingRate && (
             <p className="mt-3 text-xs text-muted-foreground">
@@ -489,11 +659,6 @@ export function CheckoutView() {
             </p>
           )}
 
-          {region === 'international' && (
-            <p className="mt-3 rounded-lg bg-secondary/60 p-3 text-sm">
-              We&apos;ll confirm the cargo delivery charge and send your full total and payment link on WhatsApp.
-            </p>
-          )}
         </div>
 
         <Button
