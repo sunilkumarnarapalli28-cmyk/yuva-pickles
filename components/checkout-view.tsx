@@ -14,7 +14,7 @@ import { useCart } from '@/components/cart-provider'
 import { useCheckout } from '@/components/checkout-provider'
 import { OrderTotals } from '@/components/order-totals'
 import { inr } from '@/lib/pricing'
-import { buildOrder, newReference, type CustomerDetails, type Region } from '@/lib/orders'
+import { buildOrder, newReference, privateOrderPath, REFERENCE_PATTERN, type CustomerDetails, type Region } from '@/lib/orders'
 import { deliveryServices, manualDeliveryCharge, type DeliveryService } from '@/lib/shipping'
 import { submitIndiaOrder } from '@/lib/submit'
 import { indianStates, isPincode, validateIndiaDetails } from '@/lib/validation'
@@ -25,24 +25,25 @@ import { whatsappUrl } from '@/config/site'
 
 type Errors = Partial<Record<keyof CustomerDetails, string>>
 
-interface InternationalAttempt {
+interface OrderAttempt {
   fingerprint: string
   reference: string
   trackingToken: string
 }
 
-const ATTEMPT_STORAGE = 'yuva-international-attempt-v1'
+const attemptStorageKey = (region: Region) => `yuva-${region}-attempt-v1`
 
 function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-function readInternationalAttempt(): InternationalAttempt | null {
+function readOrderAttempt(region: Region): OrderAttempt | null {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(ATTEMPT_STORAGE) ?? 'null')
+    const saved = JSON.parse(sessionStorage.getItem(attemptStorageKey(region)) ?? 'null')
     if (
       /^[a-f0-9]{64}$/.test(saved?.fingerprint) &&
-      /^YUVA-INTL-\d{6}-[A-Z0-9]{4,8}$/.test(saved?.reference) &&
+      REFERENCE_PATTERN.test(saved?.reference) &&
+      saved.reference.startsWith(region === 'india' ? 'YUVA-IN-' : 'YUVA-INTL-') &&
       /^[a-f0-9]{64}$/.test(saved?.trackingToken)
     ) {
       return saved
@@ -53,13 +54,26 @@ function readInternationalAttempt(): InternationalAttempt | null {
   return null
 }
 
-function saveInternationalAttempt(attempt: InternationalAttempt | null) {
+function saveOrderAttempt(region: Region, attempt: OrderAttempt | null) {
   try {
-    if (attempt) sessionStorage.setItem(ATTEMPT_STORAGE, JSON.stringify(attempt))
-    else sessionStorage.removeItem(ATTEMPT_STORAGE)
+    if (attempt) sessionStorage.setItem(attemptStorageKey(region), JSON.stringify(attempt))
+    else sessionStorage.removeItem(attemptStorageKey(region))
   } catch {
     // Retry remains available in the current checkout.
   }
+}
+
+async function prepareOrderAttempt(region: Region, payload: unknown, pending: OrderAttempt | null) {
+  const input = new TextEncoder().encode(JSON.stringify(payload))
+  const fingerprint = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', input)))
+  const previous = pending ?? readOrderAttempt(region)
+  const attempt = previous?.fingerprint === fingerprint ? previous : {
+    fingerprint,
+    reference: newReference(region),
+    trackingToken: hex(crypto.getRandomValues(new Uint8Array(32))),
+  }
+  saveOrderAttempt(region, attempt)
+  return attempt
 }
 
 function validate(region: Region, details: CustomerDetails): Errors {
@@ -119,9 +133,9 @@ export function CheckoutView() {
     service: DeliveryService
     charge: number | null
   } | null>(null)
-  const referenceRef = useRef<string | null>(null)
-  const internationalAttemptRef = useRef<InternationalAttempt | null>(null)
-  const internationalSubmitting = useRef(false)
+  const indiaAttemptRef = useRef<OrderAttempt | null>(null)
+  const internationalAttemptRef = useRef<OrderAttempt | null>(null)
+  const orderSubmitting = useRef(false)
   const [whatsappConsent, setWhatsappConsent] = useState(false)
 
   const pin = details.postal.trim()
@@ -193,14 +207,14 @@ export function CheckoutView() {
   }
 
   const placeInternational = async () => {
-    if (internationalSubmitting.current) return
+    if (orderSubmitting.current) return
     if (!whatsappConsent) {
       toast.error('Please agree to receive the quote on WhatsApp.')
       document.getElementById('whatsapp-consent')?.focus()
       return
     }
 
-    internationalSubmitting.current = true
+    orderSubmitting.current = true
     setSubmitting(true)
     let placed = false
 
@@ -213,19 +227,8 @@ export function CheckoutView() {
         })),
         whatsappConsent,
       }
-      const input = new TextEncoder().encode(JSON.stringify(payload))
-      const fingerprint = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', input)))
-      const previous = internationalAttemptRef.current ?? readInternationalAttempt()
-      const attempt = previous?.fingerprint === fingerprint
-        ? previous
-        : {
-            fingerprint,
-            reference: newReference('international'),
-            trackingToken: hex(crypto.getRandomValues(new Uint8Array(32))),
-          }
-
+      const attempt = await prepareOrderAttempt('international', payload, internationalAttemptRef.current)
       internationalAttemptRef.current = attempt
-      saveInternationalAttempt(attempt)
 
       const response = await fetch('/api/international/orders', {
         method: 'POST',
@@ -246,26 +249,22 @@ export function CheckoutView() {
       if (!response.ok || !result?.ok || result.tracking?.reference !== attempt.reference) {
         if (response.status === 409 && result?.code === 'reference_conflict') {
           internationalAttemptRef.current = null
-          saveInternationalAttempt(null)
+          saveOrderAttempt('international', null)
         }
         toast.error(result?.error ?? 'We could not confirm your request. Please try again.')
         return
       }
 
-      const fragment = new URLSearchParams({
-        ref: attempt.reference,
-        token: attempt.trackingToken,
-      })
       placed = true
-      saveInternationalAttempt(null)
+      saveOrderAttempt('international', null)
       internationalAttemptRef.current = null
       finishCheckout(isBuyNow)
-      router.replace(`/order/status/#${fragment.toString()}`)
+      router.replace(privateOrderPath(attempt.reference, attempt.trackingToken))
     } catch {
       toast.error('We could not confirm your request. Please try again.')
     } finally {
       if (!placed) {
-        internationalSubmitting.current = false
+        orderSubmitting.current = false
         setSubmitting(false)
       }
     }
@@ -277,57 +276,69 @@ export function CheckoutView() {
       return
     }
 
+    if (orderSubmitting.current) return
+    orderSubmitting.current = true
     setSubmitting(true)
-    referenceRef.current ??= newReference('india')
-    const reference = referenceRef.current
-    const deliveryCharge = delivery
+    let placed = false
 
-    const result = await submitIndiaOrder({
-      reference,
-      customer: details,
-      items: availableLines.map((line, index) => ({
-        ...shippingItems[index],
-        note: line.note.trim(),
-      })),
-      expectedDelivery: deliveryCharge,
-      deliveryService,
-    })
-
-    setSubmitting(false)
-
-    if (result.quoteChanged) {
-      setServerQuote({
-        key: quoteKey,
-        service: deliveryService,
-        charge: result.quoteChanged.deliveryCharge,
+    try {
+      const payload = {
+        customer: details,
+        items: availableLines.map((line, index) => ({
+          ...shippingItems[index],
+          note: line.note.trim(),
+        })),
+        deliveryService,
+      }
+      const attempt = await prepareOrderAttempt('india', payload, indiaAttemptRef.current)
+      indiaAttemptRef.current = attempt
+      const result = await submitIndiaOrder({
+        ...payload,
+        reference: attempt.reference,
+        trackingToken: attempt.trackingToken,
+        expectedDelivery: delivery,
       })
-      toast.error(result.message ?? 'The delivery charge changed. Please review it and try again.')
-      return
+
+      if (result.quoteChanged) {
+        setServerQuote({ key: quoteKey, service: deliveryService, charge: result.quoteChanged.deliveryCharge })
+        toast.error(result.message ?? 'The delivery charge changed. Please review it and try again.')
+        return
+      }
+
+      if (result.mode === 'failed') {
+        if (result.referenceConflict) {
+          indiaAttemptRef.current = null
+          saveOrderAttempt('india', null)
+        }
+        toast.error(result.message ?? 'Something went wrong. Please try again.')
+        return
+      }
+
+      const order = result.order ?? buildOrder({
+        region, customer: details, lines, totals, deliveryCharge: delivery,
+        deliveryService, reference: attempt.reference,
+      })
+      const trackingUrl = result.mode === 'sent' && result.trackingSaved
+        ? privateOrderPath(order.reference, attempt.trackingToken)
+        : undefined
+      setLastOrder({ order, submit: result, trackingUrl, buyNow: isBuyNow })
+
+      if (result.mode === 'sent') {
+        indiaAttemptRef.current = null
+        saveOrderAttempt('india', null)
+        finishCheckout(isBuyNow)
+      }
+
+      placed = true
+      router.replace(trackingUrl ?? '/order/')
+    } catch {
+      toast.error('We could not confirm your order. Please try again.')
+    } finally {
+      if (!placed) {
+        orderSubmitting.current = false
+        setSubmitting(false)
+      }
     }
-
-    if (result.mode === 'failed') {
-      toast.error(result.message ?? 'Something went wrong. Please try again.')
-      return
-    }
-
-    const order = result.order ?? buildOrder({
-      region,
-      customer: details,
-      lines,
-      totals,
-      deliveryCharge,
-      deliveryService,
-      reference,
-    })
-
-    setLastOrder({ order, submit: result, buyNow: isBuyNow })
-
-    if (result.mode === 'sent') {
-      referenceRef.current = null
-      finishCheckout(isBuyNow)
-    }
-
-    router.push('/order/')
   }
 
   const field = (
@@ -412,7 +423,6 @@ export function CheckoutView() {
                   setServerQuote(null)
                   setDeliveryService('surface')
                   setWhatsappConsent(false)
-                  referenceRef.current = null
                 }}
                 className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
               >

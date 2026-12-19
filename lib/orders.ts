@@ -60,6 +60,8 @@ export interface StoredOrder {
   submit: { mode: SubmitMode; message?: string }
   /** Prefilled international Google Form link. */
   handoffUrl?: string
+  /** Contains the private token in the URL fragment. */
+  trackingUrl?: string
   /** Whether this order came from Buy Now. */
   buyNow?: boolean
 }
@@ -80,6 +82,23 @@ export function newReference(region: Region): string {
 }
 
 export const REFERENCE_PATTERN = /^YUVA-(IN|INTL)-\d{6}-[A-Z0-9]{4,8}$/
+export const INDIA_REFERENCE_PATTERN = /^YUVA-IN-\d{6}-[A-Z0-9]{4,8}$/
+export const ORDER_TRACKING_TOKEN_PATTERN = /^[a-f0-9]{64}$/
+
+export interface IndiaOrderStatus {
+  reference: string
+  items: string
+  subtotal: number
+  deliveryCharge: number | null
+  total: number | null
+  expectedArrival: string
+  status: string
+  paymentStatus: 'Paid' | 'Cancelled' | 'Payment reported' | 'Awaiting total' | 'Awaiting payment'
+}
+
+export function privateOrderPath(reference: string, trackingToken: string): string {
+  return `/order/status/#${new URLSearchParams({ ref: reference, token: trackingToken })}`
+}
 
 export function buildOrder(args: {
   region: Region

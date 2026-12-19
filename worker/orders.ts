@@ -1,22 +1,42 @@
 import { sheetConfigured, type Env } from './env'
 import { resolveDelivery } from './delivery'
-import { cleanText, fail, json, readJson, sameOrigin } from './http'
+import { cleanText, fail, json, readJson, sameOrigin, sha256Hex } from './http'
 import { sheetCall } from './sheets'
-import { buildOrder, itemsSummary } from '../lib/orders'
+import { buildOrder, INDIA_REFERENCE_PATTERN, itemsSummary, ORDER_TRACKING_TOKEN_PATTERN, type IndiaOrderStatus } from '../lib/orders'
 import { priceItems } from '../lib/order-pricing'
 import { indianMobile } from '../lib/phone'
 import { deliveryServices, isDeliveryService } from '../lib/shipping'
 import { isPincode, validateIndiaDetails, type IndiaDetails } from '../lib/validation'
 
-const INDIA_REFERENCE = /^YUVA-IN-\d{6}-[A-Z0-9]{4,8}$/
-
 interface SavedIndiaOrder {
   duplicate: boolean
+  trackingSaved?: boolean
   existing?: {
     deliveryCharge: number | null
     total: number | null
     status: string
   }
+}
+
+function readPrivateIndiaOrder(env: Env, reference: string, trackingTokenHash: string) {
+  return sheetCall<{ found: boolean; order?: IndiaOrderStatus }>(env, 'getIndiaOrderStatus', { reference, trackingTokenHash })
+}
+
+export async function handleIndiaOrderStatus(request: Request, env: Env): Promise<Response> {
+  if (!sameOrigin(request)) return fail('Not allowed.', 403)
+  const body = await readJson(request, 2048)
+  const reference = body?.reference
+  const trackingToken = body?.trackingToken
+  if (typeof reference !== 'string' || !INDIA_REFERENCE_PATTERN.test(reference) ||
+      typeof trackingToken !== 'string' || !ORDER_TRACKING_TOKEN_PATTERN.test(trackingToken)) {
+    return fail('Order not found.', 404)
+  }
+
+  const saved = await readPrivateIndiaOrder(env, reference, await sha256Hex(trackingToken))
+  if (!saved.ok) return fail('Order status is temporarily unavailable.', 502)
+  if (!saved.data.found || !saved.data.order) return fail('Order not found.', 404)
+
+  return json({ ok: true, tracking: saved.data.order })
 }
 
 /** POST /api/shipping-rate */
@@ -75,7 +95,14 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
   if (!body) return fail('Invalid request.')
 
   const reference = typeof body.reference === 'string' ? body.reference : ''
-  if (!INDIA_REFERENCE.test(reference)) return fail('Invalid order reference.')
+  if (!INDIA_REFERENCE_PATTERN.test(reference)) return fail('Invalid order reference.')
+
+  const trackingToken = body.trackingToken
+  if (trackingToken !== undefined &&
+      (typeof trackingToken !== 'string' || !ORDER_TRACKING_TOKEN_PATTERN.test(trackingToken))) {
+    return fail('Invalid private order token.')
+  }
+  const trackingTokenHash = typeof trackingToken === 'string' ? await sha256Hex(trackingToken) : undefined
 
   const details = readDetails(body.customer)
   if (!details) return fail('Invalid delivery details.')
@@ -104,7 +131,20 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
 
   const quote = await resolveDelivery(env, details.postal.trim(), priced.totals, service)
 
-  if (service === 'express' && quote.charge === null) {
+  const expressUnavailable = service === 'express' && quote.charge === null
+  if (trackingTokenHash && (expressUnavailable || quote.charge !== expected)) {
+    const tracked = await readPrivateIndiaOrder(env, reference, trackingTokenHash)
+    if (tracked.ok && tracked.data.found && tracked.data.order) {
+      const savedOrder = tracked.data.order
+      const order = buildOrder({
+        region: 'india', customer: { ...details, phone, country: 'India' }, lines: priced.lines,
+        totals: priced.totals, deliveryCharge: savedOrder.deliveryCharge, deliveryService: service, reference,
+      })
+      return json({ ok: true, duplicate: true, trackingSaved: true, order: { ...order, subtotal: savedOrder.subtotal, total: savedOrder.total, status: savedOrder.status } })
+    }
+  }
+
+  if (expressUnavailable) {
     return fail('Express Shipping is unavailable for this order. Please choose Surface Shipping.', 409, {
       code: 'quote_changed',
       charge: null,
@@ -129,7 +169,7 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
   })
 
   const items = itemsSummary(order)
-  const saved = await sheetCall<SavedIndiaOrder>(env, 'createIndiaOrder', {
+  const saved = await sheetCall<SavedIndiaOrder>(env, trackingTokenHash ? 'createTrackedIndiaOrder' : 'createIndiaOrder', {
     order: {
       reference: order.reference,
       createdAt: order.createdAt,
@@ -144,10 +184,14 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
       subtotal: order.subtotal,
       deliveryCharge: order.deliveryCharge,
       status: order.status,
+      trackingTokenHash,
     },
   })
 
   if (!saved.ok) {
+    if (saved.error === 'The order reference is already in use.') {
+      return fail('This order reference is already in use. Please try again.', 409, { code: 'reference_conflict' })
+    }
     console.error('createIndiaOrder failed', saved.error)
     return fail('We could not confirm your order. Please try again in a moment.', 502, {
       code: 'sheet_failed',
@@ -162,5 +206,5 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
     order.status = existing.status || order.status
   }
 
-  return json({ ok: true, duplicate: saved.data.duplicate, order })
+  return json({ ok: true, duplicate: saved.data.duplicate, trackingSaved: saved.data.trackingSaved === true, order })
 }

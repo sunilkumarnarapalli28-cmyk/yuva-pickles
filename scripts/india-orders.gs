@@ -1,50 +1,28 @@
-/**
- * YUVA Homemade Pickles: order Sheet web app.
- *
- * The Cloudflare Worker (worker/sheets.ts) is the only caller. It POSTs JSON
- * { secret, action, ...payload } and gets back { ok: true, data } or { ok: false, error }.
- * The Sheet itself stays private. This script runs as Sunil.
- *
- * SETUP (once)
- *  1. Open the order Sheet > Extensions > Apps Script. Paste this whole file over Code.gs.
- *  2. Run `generateSecret` once (Run button). Approve the permissions. Open View > Logs (or Execution log)
- *     and copy the secret. This is the Worker's SHEETS_WEBHOOK_SECRET. It is also stored as the
- *     script property SHEETS_WEBHOOK_SECRET (Project Settings > Script properties).
- *  3. Run `setupSheet` once. It creates the "Notification Log" tab and adds any missing
- *     Sunil-only columns (Delivery charge, Status, Expected arrival, Tracking link, ...).
- *  4. Deploy > New deployment > type Web app. Execute as: Me. Who has access: Anyone.
- *     Copy the Web app URL. That is the Worker's SHEETS_WEBHOOK_URL.
- *  5. After editing this file later, use Deploy > Manage deployments > Edit > New version,
- *     so the URL stays the same.
- *
- * HOW COLUMNS ARE FOUND
- *  Columns are located by their header text in row 1, not by position, so Sunil can reorder or
- *  insert columns. Names follow config/sheets.ts. A few alternative spellings are accepted so a
- *  Google Form's response columns (for International Orders) also work.
- *
- * WHAT THIS SCRIPT NEVER DOES
- *  - It never writes the Total column. Keep Total as a formula in the Sheet.
- *  - It never writes customer details for an existing row. updateOrder only touches Sunil-only columns.
- *  - It never trusts cell text as a formula: everything it writes is stored as plain text or a number.
- */
-
 var TAB_INDIA = 'India Orders';
 var TAB_INTERNATIONAL = 'International Orders';
 var TAB_LOG = 'Notification Log';
 
+var QUOTE_WEBHOOK_URL =
+  'https://yuva-pickles.yuvapickles.workers.dev/api/internal/international-quote';
+
 var REFERENCE_PATTERN = /^YUVA-(IN|INTL)-\d{6}-[A-Z0-9]{4,8}$/;
 var INDIA_REFERENCE_PATTERN = /^YUVA-IN-\d{6}-[A-Z0-9]{4,8}$/;
+var INTERNATIONAL_REFERENCE_PATTERN = /^YUVA-INTL-\d{6}-[A-Z0-9]{4,8}$/;
+var TRACKING_HASH_PATTERN = /^[a-f0-9]{64}$/;
 var CLAIM_WINDOW_MS = 2 * 60 * 1000;
 var LOCK_WAIT_MS = 20000;
 
-// Keep in sync with orderStatuses in config/sheets.ts.
 var STATUSES = {
-  india: ['Order requested', 'Delivery charge pending', 'Awaiting payment', 'Payment reported', 'Paid', 'Shipped', 'Delivered', 'Cancelled'],
-  international: ['Request received', 'Quote sent', 'Payment reported', 'Paid', 'Shipped', 'Delivered', 'Cancelled']
+  india: [
+    'Order requested', 'Delivery charge pending', 'Awaiting payment',
+    'Payment reported', 'Paid', 'Shipped', 'Delivered', 'Cancelled'
+  ],
+  international: [
+    'Request received', 'Quote sent', 'Payment reported',
+    'Paid', 'Shipped', 'Delivered', 'Cancelled'
+  ]
 };
 
-// Header text accepted for each field (lowercase letters and digits only).
-// Exact match first. Then "header starts with alias", for aliases of 8+ characters only.
 var ALIASES = {
   reference: ['reference', 'orderreference'],
   createdAt: ['createdat', 'timestamp'],
@@ -65,10 +43,12 @@ var ALIASES = {
   status: ['status', 'orderstatus'],
   expectedArrival: ['expectedarrival'],
   trackingUrl: ['trackinglink', 'trackingurl'],
-  notes: ['internalnotes']
+  notes: ['internalnotes'],
+  trackingTokenHash: ['websitetrackingtokenhash'],
+  paymentStatus: ['paymentstatus'],
+  indiaTrackingTokenHash: ['indiatrackingtokenhash']
 };
 
-// Header written when a Sunil-only column is missing.
 var TITLES = {
   deliveryCharge: 'Delivery charge (INR)',
   cargoCharge: 'Cargo delivery charge (INR)',
@@ -76,7 +56,10 @@ var TITLES = {
   status: 'Status',
   expectedArrival: 'Expected arrival',
   trackingUrl: 'Tracking link',
-  notes: 'Internal notes'
+  notes: 'Internal notes',
+  trackingTokenHash: 'Website tracking token hash',
+  paymentStatus: 'Payment status',
+  indiaTrackingTokenHash: 'India tracking token hash'
 };
 
 var LOG_HEADERS = [
@@ -84,9 +67,11 @@ var LOG_HEADERS = [
   'WhatsApp status', 'WhatsApp detail', 'SMS status', 'SMS detail'
 ];
 
-/* ------------------------------------------------------------------ */
-/* Entry points                                                        */
-/* ------------------------------------------------------------------ */
+function openYuvaSheet_() {
+  var id = PropertiesService.getScriptProperties().getProperty('SHEETS_SPREADSHEET_ID');
+  if (!id) throw new Error('Set SHEETS_SPREADSHEET_ID in Apps Script project settings.');
+  return SpreadsheetApp.openById(id);
+}
 
 function doGet() {
   return respond({ ok: false, error: 'POST only.' });
@@ -96,11 +81,20 @@ function doPost(e) {
   try {
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     var expected = PropertiesService.getScriptProperties().getProperty('SHEETS_WEBHOOK_SECRET');
-    if (!expected) return respond({ ok: false, error: 'The script secret is not set. Run generateSecret.' });
-    if (!safeEqual(String(body.secret || ''), expected)) return respond({ ok: false, error: 'Unauthorized.' });
+
+    if (!expected) {
+      return respond({ ok: false, error: 'The script secret is not set. Run generateSecret.' });
+    }
+    if (!safeEqual(String(body.secret || ''), expected)) {
+      return respond({ ok: false, error: 'Unauthorized.' });
+    }
 
     var handlers = {
       createIndiaOrder: createIndiaOrder,
+      createTrackedIndiaOrder: createTrackedIndiaOrder,
+      getIndiaOrderStatus: getIndiaOrderStatus,
+      createInternationalOrder: createInternationalOrder,
+      getInternationalOrderStatus: getInternationalOrderStatus,
       getOrder: getOrder,
       listOrders: listOrders,
       updateOrder: updateOrder,
@@ -108,48 +102,58 @@ function doPost(e) {
       recordNotification: recordNotification,
       listNotifications: listNotifications
     };
-    var handler = handlers[body.action];
-    if (!handler) return respond({ ok: false, error: 'Unknown action.' });
-    return respond({ ok: true, data: handler(body) });
+
+    if (!Object.prototype.hasOwnProperty.call(handlers, body.action)) {
+      return respond({ ok: false, error: 'Unknown action.' });
+    }
+
+    return respond({ ok: true, data: handlers[body.action](body) });
   } catch (err) {
     console.error(err && err.stack ? err.stack : String(err));
-    return respond({ ok: false, error: err && err.message ? String(err.message) : 'Script error.' });
+    return respond({
+      ok: false,
+      error: err && err.message ? String(err.message) : 'Script error.'
+    });
   }
 }
 
-/** Run once. Creates the shared secret if there is none and prints it. */
 function generateSecret() {
   var props = PropertiesService.getScriptProperties();
   if (props.getProperty('SHEETS_WEBHOOK_SECRET')) {
-    Logger.log('A secret already exists. View it in Project Settings > Script properties. Delete the property to create a new one.');
+    Logger.log('A secret already exists. View it in Project Settings > Script properties.');
     return;
   }
-  var secret = Utilities.base64EncodeWebSafe(Utilities.getUuid() + Utilities.getUuid() + Utilities.getUuid()).replace(/=+$/, '');
+  var secret = Utilities.base64EncodeWebSafe(
+    Utilities.getUuid() + Utilities.getUuid() + Utilities.getUuid()
+  ).replace(/=+$/, '');
   props.setProperty('SHEETS_WEBHOOK_SECRET', secret);
-  Logger.log('SHEETS_WEBHOOK_SECRET = ' + secret);
+  Logger.log('Secret created. Open Project Settings > Script properties to copy it.');
 }
 
-/** Run once. Creates the Notification Log tab and adds any missing Sunil-only columns. */
 function setupSheet() {
   logSheet_();
+
   var india = requireSheet_(TAB_INDIA);
   var indiaCols = headerMap_(india);
-  ['deliveryCharge', 'status', 'expectedArrival', 'trackingUrl', 'notes'].forEach(function (key) {
+  [
+    'deliveryCharge', 'status', 'expectedArrival', 'trackingUrl', 'notes',
+    'paymentStatus', 'indiaTrackingTokenHash'
+  ].forEach(function (key) {
     ensureColumn_(india, indiaCols, key);
   });
-  var intl = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(TAB_INTERNATIONAL);
+
+  var intl = openYuvaSheet_().getSheetByName(TAB_INTERNATIONAL);
   if (intl) {
     var intlCols = headerMap_(intl);
-    ['cargoCharge', 'paymentLink', 'status', 'expectedArrival', 'trackingUrl', 'notes'].forEach(function (key) {
+    [
+      'cargoCharge', 'paymentLink', 'status', 'expectedArrival',
+      'trackingUrl', 'notes', 'trackingTokenHash'
+    ].forEach(function (key) {
       ensureColumn_(intl, intlCols, key);
     });
   }
   Logger.log('Sheet is ready.');
 }
-
-/* ------------------------------------------------------------------ */
-/* Actions                                                             */
-/* ------------------------------------------------------------------ */
 
 function createIndiaOrder(p) {
   var o = p.order || {};
@@ -158,6 +162,7 @@ function createIndiaOrder(p) {
   if (!isInt_(o.subtotal) || o.subtotal < 0) throw new Error('Invalid item subtotal.');
   var charge = o.deliveryCharge === null || o.deliveryCharge === undefined ? null : o.deliveryCharge;
   if (charge !== null && (!isInt_(charge) || charge < 0)) throw new Error('Invalid delivery charge.');
+  var trackingHash = p.action === 'createTrackedIndiaOrder' ? indiaTrackingHash_(o.trackingTokenHash) : '';
   var text = {
     createdAt: clip_(o.createdAt, 40),
     name: clip_(o.name, 120),
@@ -184,22 +189,259 @@ function createIndiaOrder(p) {
 
     var existingRow = findRow_(sheet, cols.reference, reference);
     if (existingRow > 0) {
+      var savedHash = cols.indiaTrackingTokenHash
+        ? String(sheet.getRange(existingRow, cols.indiaTrackingTokenHash).getValue())
+        : '';
+      if ((trackingHash || savedHash) && (!trackingHash || !savedHash || !safeEqual(savedHash, trackingHash))) {
+        throw new Error('The order reference is already in use.');
+      }
       var existing = readOrder_(sheet, cols, existingRow, 'india');
       return {
         duplicate: true,
+        trackingSaved: Boolean(savedHash),
         existing: { deliveryCharge: existing.deliveryCharge, total: existing.total, status: existing.status }
       };
     }
 
     var row = lastReferenceRow_(sheet, cols.reference) + 1;
-    putText_(sheet, row, cols.reference, reference);
+    if (row > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
     Object.keys(text).forEach(function (k) { putText_(sheet, row, cols[k], text[k]); });
     sheet.getRange(row, cols.subtotal).setValue(o.subtotal);
     if (charge !== null) sheet.getRange(row, cols.deliveryCharge).setValue(charge);
+    else if (cols.deliveryCharge) sheet.getRange(row, cols.deliveryCharge).clearContent();
+    if (trackingHash) {
+      putText_(sheet, row, ensureColumn_(sheet, cols, 'indiaTrackingTokenHash'), trackingHash);
+      putText_(sheet, row, ensureColumn_(sheet, cols, 'paymentStatus'), 'Awaiting payment');
+    }
     copyTotalFormula_(sheet, cols, row);
+    SpreadsheetApp.flush();
+    putText_(sheet, row, cols.reference, reference);
+    SpreadsheetApp.flush();
+    return { duplicate: false, trackingSaved: Boolean(trackingHash) };
+  });
+}
+
+function indiaTrackingHash_(value) {
+  if (typeof value !== 'string' || !TRACKING_HASH_PATTERN.test(value)) {
+    throw new Error('Invalid tracking token hash.');
+  }
+  return value;
+}
+
+function createTrackedIndiaOrder(p) {
+  return createIndiaOrder(p);
+}
+
+function getIndiaOrderStatus(p) {
+  var reference = parseReference_(p.reference);
+  if (!INDIA_REFERENCE_PATTERN.test(reference)) return { found: false };
+  var hash = indiaTrackingHash_(p.trackingTokenHash);
+  var loc = locate_(reference);
+  if (!loc || !loc.cols.indiaTrackingTokenHash) return { found: false };
+
+  var savedHash = String(loc.sheet.getRange(loc.row, loc.cols.indiaTrackingTokenHash).getValue());
+  if (!savedHash || !safeEqual(savedHash, hash)) return { found: false };
+
+  var order = readOrder_(loc.sheet, loc.cols, loc.row, 'india');
+  var payment = loc.cols.paymentStatus
+    ? norm_(loc.sheet.getRange(loc.row, loc.cols.paymentStatus).getValue())
+    : '';
+  var status = norm_(order.status);
+  var expectedArrival = loc.cols.expectedArrival
+    ? loc.sheet.getRange(loc.row, loc.cols.expectedArrival).getDisplayValue().trim()
+    : '';
+  var paymentStatus = payment === 'paid' || status === 'paid' ? 'Paid'
+    : status === 'cancelled' ? 'Cancelled'
+    : payment === 'paymentreported' || status === 'paymentreported' ? 'Payment reported'
+    : order.total === null ? 'Awaiting total'
+    : 'Awaiting payment';
+
+  return { found: true, order: {
+    reference: order.reference,
+    items: order.items,
+    subtotal: order.subtotal,
+    deliveryCharge: order.deliveryCharge,
+    total: order.total,
+    status: order.status,
+    paymentStatus: paymentStatus,
+    expectedArrival: expectedArrival
+  } };
+}
+
+function createInternationalOrder(p) {
+  var o = p.order || {};
+  var reference = parseReference_(o.reference);
+  if (!INTERNATIONAL_REFERENCE_PATTERN.test(reference)) {
+    throw new Error('Invalid international reference.');
+  }
+
+  var tokenHash = String(o.trackingTokenHash || '');
+  if (!TRACKING_HASH_PATTERN.test(tokenHash)) throw new Error('Invalid order tracking token.');
+  if (typeof o.subtotal !== 'number' || !isFinite(o.subtotal) || o.subtotal < 0) {
+    throw new Error('Invalid item subtotal.');
+  }
+
+  var createdAt = new Date(o.createdAt);
+  if (!o.createdAt || isNaN(createdAt.getTime())) throw new Error('Invalid order timestamp.');
+
+  var fields = {
+    name: clip_(o.name, 120),
+    phone: clip_(o.phone, 30),
+    email: clip_(o.email, 160),
+    country: clip_(o.country, 100),
+    address: clip_(o.address, 400),
+    city: clip_(o.city, 100),
+    state: clip_(o.state, 80),
+    postal: clip_(o.postal, 30),
+    items: clip_(o.items, 20000)
+  };
+
+  ['name', 'phone', 'email', 'country', 'address', 'city', 'items'].forEach(function (key) {
+    if (!fields[key]) throw new Error('Missing field: ' + key + '.');
+  });
+  if (!/^\+[1-9][0-9]{6,14}$/.test(fields.phone)) {
+    throw new Error('Enter a WhatsApp number with its country code.');
+  }
+  if (/^(india|in)$/i.test(fields.country)) {
+    throw new Error('Use India checkout for an India address.');
+  }
+
+  return withLock_(function () {
+    var sheet = requireSheet_(TAB_INTERNATIONAL);
+    var cols = headerMap_(sheet);
+    var required = ['reference', 'createdAt', 'subtotal', 'total'].concat(Object.keys(fields));
+    var missing = required.filter(function (key) { return !cols[key]; });
+    if (missing.length) {
+      throw new Error(TAB_INTERNATIONAL + ' is missing these columns: ' + missing.join(', ') + '.');
+    }
+    ['cargoCharge', 'expectedArrival', 'status', 'trackingTokenHash'].forEach(function (key) {
+      ensureColumn_(sheet, cols, key);
+    });
+
+    var existingRow = findRow_(sheet, cols.reference, reference);
+    if (existingRow > 0) {
+      var storedHash = String(sheet.getRange(existingRow, cols.trackingTokenHash).getValue());
+      if (!safeEqual(storedHash, tokenHash)) {
+        throw new Error('The order reference is already in use.');
+      }
+      return { duplicate: true };
+    }
+
+    var row = lastReferenceRow_(sheet, cols.reference) + 1;
+    if (row > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 1);
+    Object.keys(fields).forEach(function (key) {
+      putInternationalText_(sheet, row, cols[key], fields[key]);
+    });
+    sheet.getRange(row, cols.createdAt).setNumberFormat('yyyy-mm-dd hh:mm:ss').setValue(createdAt);
+    sheet.getRange(row, cols.subtotal).setValue(o.subtotal);
+    putText_(sheet, row, cols.status, 'Request received');
+    putText_(sheet, row, cols.trackingTokenHash, tokenHash);
+    ensureInternationalTotal_(sheet, cols, row);
+
+    // Write the reference last so a partial write can be retried.
+    SpreadsheetApp.flush();
+    putText_(sheet, row, cols.reference, reference);
     SpreadsheetApp.flush();
     return { duplicate: false };
   });
+}
+
+function getInternationalOrderStatus(p) {
+  var reference = parseReference_(p.reference);
+  var tokenHash = String(p.trackingTokenHash || '');
+  if (!INTERNATIONAL_REFERENCE_PATTERN.test(reference) || !TRACKING_HASH_PATTERN.test(tokenHash)) {
+    return { found: false };
+  }
+
+  var loc = locate_(reference);
+  if (!loc || !loc.cols.trackingTokenHash) return { found: false };
+  var storedHash = String(loc.sheet.getRange(loc.row, loc.cols.trackingTokenHash).getValue());
+  if (!safeEqual(storedHash, tokenHash)) return { found: false };
+
+  var order = readOrder_(loc.sheet, loc.cols, loc.row, loc.region);
+  return {
+    found: true,
+    order: {
+      reference: order.reference,
+      items: order.items,
+      subtotal: order.subtotal,
+      cargoCharge: order.cargoCharge,
+      total: order.total,
+      expectedArrival: order.expectedArrival,
+      status: order.status
+    }
+  };
+}
+
+function installInternationalQuoteTrigger() {
+  var ss = openYuvaSheet_();
+  var exists = ScriptApp.getProjectTriggers().some(function (trigger) {
+    return trigger.getHandlerFunction() === 'onInternationalQuoteEdit' &&
+      trigger.getTriggerSourceId() === ss.getId();
+  });
+  if (!exists) {
+    ScriptApp.newTrigger('onInternationalQuoteEdit').forSpreadsheet(ss).onEdit().create();
+  }
+  Logger.log('The international quote edit trigger is installed.');
+}
+
+function onInternationalQuoteEdit(e) {
+  if (!e || !e.range) return;
+  var sheet = e.range.getSheet();
+  if (sheet.getName() !== TAB_INTERNATIONAL) return;
+
+  var cols = headerMap_(sheet);
+  if (!cols.reference || !cols.cargoCharge || !cols.expectedArrival || !cols.trackingTokenHash) {
+    return;
+  }
+
+  var firstColumn = e.range.getColumn();
+  var lastColumn = e.range.getLastColumn();
+  var quoteColumnEdited = [cols.cargoCharge, cols.expectedArrival].some(function (column) {
+    return column >= firstColumn && column <= lastColumn;
+  });
+  if (!quoteColumnEdited) return;
+
+  var firstRow = Math.max(2, e.range.getRow());
+  var lastRow = e.range.getLastRow();
+  if (lastRow < firstRow) return;
+
+  var rows = sheet.getRange(firstRow, 1, lastRow - firstRow + 1, sheet.getLastColumn()).getValues();
+  var secret = PropertiesService.getScriptProperties().getProperty('SHEETS_WEBHOOK_SECRET');
+  if (!secret) throw new Error('The Sheets webhook secret is missing.');
+
+  var failures = [];
+  rows.forEach(function (values) {
+    if (!values[cols.trackingTokenHash - 1]) return;
+    var cargo = values[cols.cargoCharge - 1];
+    var arrival = values[cols.expectedArrival - 1];
+    var reference = String(values[cols.reference - 1]).trim().toUpperCase();
+    var status = cols.status ? values[cols.status - 1] : '';
+
+    if (!INTERNATIONAL_REFERENCE_PATTERN.test(reference)) return;
+    if (['Paid', 'Shipped', 'Delivered', 'Cancelled'].indexOf(status) >= 0) return;
+    if (typeof cargo !== 'number' || !isFinite(cargo) || cargo < 0 || !String(arrival).trim()) return;
+
+    try {
+      var response = UrlFetchApp.fetch(QUOTE_WEBHOOK_URL, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify({ secret: secret, reference: reference }),
+        muteHttpExceptions: true,
+        followRedirects: false
+      });
+      var code = response.getResponseCode();
+      if (code < 200 || code >= 300 || JSON.parse(response.getContentText()).ok !== true) {
+        failures.push(reference);
+      }
+    } catch (error) {
+      failures.push(reference);
+    }
+  });
+
+  if (failures.length) {
+    throw new Error('Quote notification could not be queued for: ' + failures.join(', '));
+  }
 }
 
 function getOrder(p) {
@@ -213,15 +455,18 @@ function listOrders(p) {
   var limit = Math.max(1, Math.min(200, Number(p.limit) || 40));
   var tz = Session.getScriptTimeZone();
   var items = [];
+
   [[TAB_INDIA, 'india'], [TAB_INTERNATIONAL, 'international']].forEach(function (pair) {
-    var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(pair[0]);
+    var sheet = openYuvaSheet_().getSheetByName(pair[0]);
     if (!sheet || sheet.getLastRow() < 2) return;
     var cols = headerMap_(sheet);
     if (!cols.reference) return;
+
     var last = sheet.getLastRow();
     var start = Math.max(2, last - limit + 1);
     var width = Math.max(sheet.getLastColumn(), 1);
     var rows = sheet.getRange(start, 1, last - start + 1, width).getValues();
+
     rows.forEach(function (vals, i) {
       var order = orderFromValues_(vals, cols, pair[0], pair[1], tz);
       if (!order.reference) return;
@@ -240,12 +485,14 @@ function listOrders(p) {
       });
     });
   });
+
   items.sort(function (a, b) {
     var ta = isFinite(a.time) ? a.time : 0;
     var tb = isFinite(b.time) ? b.time : 0;
     return tb - ta || b.seq - a.seq;
   });
-  return { orders: items.slice(0, limit).map(function (x) { return x.row; }) };
+
+  return { orders: items.slice(0, limit).map(function (item) { return item.row; }) };
 }
 
 function updateOrder(p) {
@@ -259,25 +506,31 @@ function updateOrder(p) {
   var clean = {};
   Object.keys(fields).forEach(function (key) {
     if (allowed.indexOf(key) < 0) throw new Error('This field cannot be changed: ' + key + '.');
-    var v = fields[key];
+    var value = fields[key];
+
     if (key === 'deliveryCharge' || key === 'cargoCharge') {
-      if (!isInt_(v) || v < 0 || v > 100000) throw new Error('Enter the charge in whole rupees.');
-      clean[key] = { value: v, text: false };
+      if (!isInt_(value) || value < 0 || value > 100000) {
+        throw new Error('Enter the charge in whole rupees.');
+      }
+      clean[key] = { value: value, text: false };
     } else if (key === 'status') {
-      if (STATUSES[region].indexOf(v) < 0) throw new Error('Unknown status: ' + clip_(v, 40) + '.');
-      clean[key] = { value: v, text: true };
+      if (STATUSES[region].indexOf(value) < 0) {
+        throw new Error('Unknown status: ' + clip_(value, 40) + '.');
+      }
+      clean[key] = { value: value, text: true };
     } else if (key === 'paymentLink' || key === 'trackingUrl') {
-      var link = clip_(v, key === 'paymentLink' ? 500 : 300);
+      var link = clip_(value, key === 'paymentLink' ? 500 : 300);
       if (link && !/^https:\/\//i.test(link)) throw new Error('Links must start with https://');
       clean[key] = { value: link, text: true };
     } else {
-      clean[key] = { value: clip_(v, 60), text: true };
+      clean[key] = { value: clip_(value, 60), text: true };
     }
   });
 
   return withLock_(function () {
     var loc = locate_(reference);
     if (!loc) return { found: false };
+
     Object.keys(clean).forEach(function (key) {
       ensureColumn_(loc.sheet, loc.cols, key);
       var item = clean[key];
@@ -289,11 +542,6 @@ function updateOrder(p) {
   });
 }
 
-/**
- * Claims a notification key under a lock so the same message is never sent twice.
- * new: first claim. done: every channel already sent. in-progress: another request holds it.
- * retry: an earlier attempt failed or went stale, so only the unsent channels should be tried.
- */
 function claimNotification(p) {
   var key = clip_(p.key, 200);
   var reference = parseReference_(p.reference);
@@ -317,11 +565,14 @@ function claimNotification(p) {
 
     var vals = sheet.getRange(rowIndex, 1, 1, LOG_HEADERS.length).getValues()[0];
     var row = logRow_(vals);
-    if (row.whatsapp.status === 'sent' && row.sms.status === 'sent') return { state: 'done', row: row };
+    if (row.whatsapp.status === 'sent' && row.sms.status === 'sent') {
+      return { state: 'done', row: row };
+    }
 
     var claimed = timeOf_(vals[4]);
     var recorded = timeOf_(vals[5]);
-    var inFlight = isFinite(claimed) && (!isFinite(recorded) || recorded < claimed) && Date.now() - claimed < CLAIM_WINDOW_MS;
+    var inFlight = isFinite(claimed) && (!isFinite(recorded) || recorded < claimed) &&
+      Date.now() - claimed < CLAIM_WINDOW_MS;
     if (inFlight) return { state: 'in-progress', row: row };
 
     putText_(sheet, rowIndex, 5, nowIso);
@@ -335,6 +586,7 @@ function recordNotification(p) {
   if (!key) throw new Error('Missing key.');
   var wa = channel_(p.whatsapp);
   var sms = channel_(p.sms);
+
   return withLock_(function () {
     var sheet = logSheet_();
     var rowIndex = findRow_(sheet, 1, key);
@@ -352,6 +604,7 @@ function listNotifications(p) {
   var sheet = logSheet_();
   var last = sheet.getLastRow();
   if (last < 2) return { rows: [] };
+
   var all = sheet.getRange(2, 1, last - 1, LOG_HEADERS.length).getValues();
   var rows = [];
   for (var i = all.length - 1; i >= 0 && rows.length < 50; i--) {
@@ -360,34 +613,36 @@ function listNotifications(p) {
   return { rows: rows };
 }
 
-/* ------------------------------------------------------------------ */
-/* Sheet helpers                                                       */
-/* ------------------------------------------------------------------ */
-
-function norm_(s) {
-  return String(s === null || s === undefined ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, '');
+function norm_(value) {
+  return String(value === null || value === undefined ? '' : value)
+    .toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
 function requireSheet_(name) {
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  var sheet = openYuvaSheet_().getSheetByName(name);
   if (!sheet) throw new Error('The "' + name + '" tab was not found in the Sheet.');
   return sheet;
 }
 
-/** Map of field key to 1-based column number, from row 1 headers. */
 function headerMap_(sheet) {
   var width = sheet.getLastColumn();
   var cols = {};
   if (width < 1) return cols;
+
   var headers = sheet.getRange(1, 1, 1, width).getValues()[0].map(norm_);
   Object.keys(ALIASES).forEach(function (key) {
     var aliases = ALIASES[key];
     var found = -1;
-    for (var a = 0; a < aliases.length && found < 0; a++) found = headers.indexOf(aliases[a]);
+    for (var a = 0; a < aliases.length && found < 0; a++) {
+      found = headers.indexOf(aliases[a]);
+    }
     for (var b = 0; b < aliases.length && found < 0; b++) {
       if (aliases[b].length < 8) continue;
       for (var h = 0; h < headers.length; h++) {
-        if (headers[h].indexOf(aliases[b]) === 0) { found = h; break; }
+        if (headers[h].indexOf(aliases[b]) === 0) {
+          found = h;
+          break;
+        }
       }
     }
     if (found >= 0) cols[key] = found + 1;
@@ -395,7 +650,6 @@ function headerMap_(sheet) {
   return cols;
 }
 
-/** Adds a Sunil-only column at the end of the header row when it is missing. */
 function ensureColumn_(sheet, cols, key) {
   if (cols[key]) return cols[key];
   var title = TITLES[key];
@@ -407,7 +661,7 @@ function ensureColumn_(sheet, cols, key) {
 }
 
 function logSheet_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var ss = openYuvaSheet_();
   var sheet = ss.getSheetByName(TAB_LOG);
   if (!sheet) {
     sheet = ss.insertSheet(TAB_LOG);
@@ -417,7 +671,6 @@ function logSheet_() {
   return sheet;
 }
 
-/** 1-based row of the first data row whose cell in `col` equals `value` (case-insensitive), or -1. */
 function findRow_(sheet, col, value) {
   var last = sheet.getLastRow();
   if (last < 2) return -1;
@@ -429,7 +682,6 @@ function findRow_(sheet, col, value) {
   return -1;
 }
 
-/** Last row that has a reference, so new orders go under pre-filled formula rows. */
 function lastReferenceRow_(sheet, col) {
   var last = sheet.getLastRow();
   if (last < 2) return 1;
@@ -446,7 +698,16 @@ function putText_(sheet, row, col, value) {
   cell.setValue(value);
 }
 
-/** Total stays a formula. If the row above has one and this row does not, carry it down. */
+function putInternationalText_(sheet, row, col, value) {
+  var cell = sheet.getRange(row, col);
+  cell.setNumberFormat('@');
+  if (value) {
+    cell.setRichTextValue(SpreadsheetApp.newRichTextValue().setText(value).build());
+  } else {
+    cell.clearContent();
+  }
+}
+
 function copyTotalFormula_(sheet, cols, row) {
   if (!cols.total || row < 3) return;
   var here = sheet.getRange(row, cols.total);
@@ -455,10 +716,22 @@ function copyTotalFormula_(sheet, cols, row) {
   if (above.getFormula()) above.copyTo(here);
 }
 
+function ensureInternationalTotal_(sheet, cols, row) {
+  var total = sheet.getRange(row, cols.total);
+  if (total.getFormula()) return;
+
+  var firstFormula = sheet.getRange(2, cols.total).getFormula();
+  if (/^=\s*ARRAYFORMULA\s*\(/i.test(firstFormula)) return;
+
+  var cargo = 'RC[' + (cols.cargoCharge - cols.total) + ']';
+  var subtotal = 'RC[' + (cols.subtotal - cols.total) + ']';
+  total.setFormulaR1C1('=IF(ISNUMBER(' + cargo + '),ROUND(' + subtotal + '+' + cargo + ',2),"")');
+}
+
 function locate_(reference) {
   var region = regionOf_(reference);
   var name = region === 'india' ? TAB_INDIA : TAB_INTERNATIONAL;
-  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  var sheet = openYuvaSheet_().getSheetByName(name);
   if (!sheet) return null;
   var cols = headerMap_(sheet);
   if (!cols.reference) return null;
@@ -474,6 +747,7 @@ function readOrder_(sheet, cols, row, region) {
 
 function orderFromValues_(vals, cols, tab, region, tz) {
   function cell(key) { return cols[key] ? vals[cols[key] - 1] : ''; }
+
   var subtotal = toNumber_(cell('subtotal'));
   var delivery = region === 'india' ? toNumber_(cell('deliveryCharge')) : null;
   var cargo = region === 'international' ? toNumber_(cell('cargoCharge')) : null;
@@ -494,7 +768,7 @@ function orderFromValues_(vals, cols, tab, region, tz) {
     paymentLink: region === 'international' ? text_(cell('paymentLink'), tz) : '',
     total: shipping === null ? null : (subtotal === null ? 0 : subtotal) + shipping,
     status: text_(cell('status'), tz),
-    expectedArrival: text_(cell('expectedArrival'), tz),
+    expectedArrival: arrivalText_(cell('expectedArrival'), tz),
     trackingUrl: text_(cell('trackingUrl'), tz)
   };
 }
@@ -510,12 +784,9 @@ function logRow_(vals) {
   };
 }
 
-/* ------------------------------------------------------------------ */
-/* Small utilities                                                     */
-/* ------------------------------------------------------------------ */
-
 function respond(obj) {
-  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
 }
 
 function withLock_(fn) {
@@ -531,7 +802,9 @@ function withLock_(fn) {
 function safeEqual(a, b) {
   var diff = a.length ^ b.length;
   var len = Math.max(a.length, b.length);
-  for (var i = 0; i < len; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  for (var i = 0; i < len; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  }
   return diff === 0;
 }
 
@@ -545,34 +818,41 @@ function regionOf_(reference) {
   return reference.indexOf('YUVA-INTL-') === 0 ? 'international' : 'india';
 }
 
-function isInt_(v) {
-  return typeof v === 'number' && isFinite(v) && Math.floor(v) === v;
+function isInt_(value) {
+  return typeof value === 'number' && isFinite(value) && Math.floor(value) === value;
 }
 
-function clip_(v, max) {
-  return String(v === null || v === undefined ? '' : v).trim().slice(0, max);
+function clip_(value, max) {
+  return String(value === null || value === undefined ? '' : value).trim().slice(0, max);
 }
 
-function toNumber_(v) {
-  if (v === '' || v === null || v === undefined) return null;
-  if (typeof v === 'number') return isFinite(v) ? v : null;
-  var n = Number(String(v).replace(/[^0-9.\-]/g, ''));
-  return String(v).replace(/[^0-9.\-]/g, '') === '' || !isFinite(n) ? null : n;
+function toNumber_(value) {
+  if (value === '' || value === null || value === undefined) return null;
+  if (typeof value === 'number') return isFinite(value) ? value : null;
+  var cleaned = String(value).replace(/[^0-9.\-]/g, '');
+  var number = Number(cleaned);
+  return cleaned === '' || !isFinite(number) ? null : number;
 }
 
-/** Cell value as display text. Dates become ISO, except arrival-style dates which stay readable. */
-function text_(v, tz) {
-  if (v === null || v === undefined) return '';
-  if (v instanceof Date) return isNaN(v.getTime()) ? '' : v.toISOString();
-  return String(v).trim();
+function text_(value, tz) {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) return isNaN(value.getTime()) ? '' : value.toISOString();
+  return String(value).trim();
 }
 
-function timeOf_(v) {
-  if (v instanceof Date) return v.getTime();
-  return Date.parse(String(v || ''));
+function arrivalText_(value, timezone) {
+  if (value instanceof Date && !isNaN(value.getTime())) {
+    return Utilities.formatDate(value, timezone || Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  }
+  return text_(value, timezone);
 }
 
-function channel_(c) {
-  c = c && typeof c === 'object' ? c : {};
-  return { status: clip_(c.status || 'failed', 40), detail: clip_(c.detail, 500) };
+function timeOf_(value) {
+  if (value instanceof Date) return value.getTime();
+  return Date.parse(String(value || ''));
+}
+
+function channel_(value) {
+  var channel = value && typeof value === 'object' ? value : {};
+  return { status: clip_(channel.status || 'failed', 40), detail: clip_(channel.detail, 500) };
 }

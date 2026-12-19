@@ -42,17 +42,9 @@ export function SiteHeader() {
               <Link href="/custom-request/" onClick={() => setOpen(false)} className="border-b py-3 text-base font-medium">
                 Custom request
               </Link>
-              <div className="mt-4 flex gap-2">
-                <Button variant="outline" className="flex-1" render={<Link href="/login/" onClick={() => setOpen(false)} />}>
-                  Log in
-                </Button>
-                <Button className="flex-1" render={<Link href="/signup/" onClick={() => setOpen(false)} />}>
-                  Sign up
-                </Button>
-              </div>
               <Button
                 variant="secondary"
-                className="mt-2"
+                className="mt-4"
                 render={<a href={whatsappUrl('Hi YUVA, I have a question.')} target="_blank" rel="noopener noreferrer" />}
               >
                 Chat on WhatsApp
@@ -89,12 +81,6 @@ export function SiteHeader() {
         </nav>
 
         <div className="ml-auto flex items-center gap-1">
-          <Button variant="ghost" className="hidden md:inline-flex" render={<Link href="/login/" />}>
-            Log in
-          </Button>
-          <Button variant="outline" className="hidden md:inline-flex" render={<Link href="/signup/" />}>
-            Sign up
-          </Button>
           <Button variant="default" size="icon" className="relative ml-1" render={<Link href="/cart/" />} aria-label={`Cart, ${count} item${count === 1 ? '' : 's'}`}>
             <ShoppingCartIcon />
             {count > 0 && (
