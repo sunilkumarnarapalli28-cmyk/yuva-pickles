@@ -3,7 +3,6 @@ import { sha256Hex } from './http'
 import { sendSms, sendWhatsApp, type ChannelResult } from './notify'
 import { sheetCall, type NotificationLogRow, type SheetOrder } from './sheets'
 import {
-  deliveryConfirmed,
   expectedArrival,
   internationalQuote,
   type MessageTemplate,
@@ -11,53 +10,61 @@ import {
   type NotifyOrder,
 } from '../lib/notifications'
 import { providerNumber } from '../lib/phone'
-import { inr } from '../lib/pricing'
 
 export type Sendable = Exclude<NotificationEvent, 'order-received'>
 
-export function toNotifyOrder(o: SheetOrder): NotifyOrder {
-  const shipping = o.region === 'india' ? o.deliveryCharge : o.cargoCharge
+export function toNotifyOrder(order: SheetOrder): NotifyOrder {
+  const shipping = order.region === 'india' ? order.deliveryCharge : order.cargoCharge
+
   return {
-    reference: o.reference,
-    region: o.region,
-    name: o.name,
-    items: o.items,
-    subtotal: o.subtotal,
+    reference: order.reference,
+    region: order.region,
+    name: order.name,
+    items: order.items,
+    subtotal: order.subtotal,
     shipping,
-    total: shipping === null ? null : o.subtotal + shipping,
+    total: shipping === null ? null : order.subtotal + shipping,
   }
 }
 
-/** Form-entered international numbers may lack the leading +. */
-function recipient(o: SheetOrder): string | null {
-  const raw = o.phone.trim()
-  if (o.region === 'india') return providerNumber('india', raw)
-  return providerNumber('international', raw.startsWith('+') ? raw : `+${raw.replace(/\D/g, '')}`)
+function recipient(order: SheetOrder): string | null {
+  const phone = order.phone.trim()
+  const withCountryCode = phone.startsWith('+') ? phone : `+${phone.replace(/\D/g, '')}`
+  return providerNumber('international', withCountryCode)
 }
 
-function payInstructions(env: Env, o: NotifyOrder): string {
-  const site = (env.SITE_URL ?? '').replace(/\/$/, '')
-  if (!site) return 'Pay by UPI. Sunil will share the payment details.'
-  const total = o.subtotal + (o.shipping ?? 0)
-  return `Pay by UPI here: ${site}/pay/?ref=${encodeURIComponent(o.reference)}&amt=${total} (${inr(total)})`
-}
-
-/** The exact message for an event, built from what the Sheet currently holds. */
-export function buildMessage(env: Env, event: Sendable, order: SheetOrder): { template: MessageTemplate; parts: string[] } | { error: string } {
-  const n = toNotifyOrder(order)
-  if (event === 'delivery-confirmed') {
-    if (order.region !== 'india' || n.shipping === null) return { error: 'Confirm the delivery charge first.' }
-    return { template: deliveryConfirmed(n, payInstructions(env, n)), parts: [String(n.shipping)] }
+export function buildMessage(
+  event: Sendable,
+  order: SheetOrder,
+): { template: MessageTemplate; parts: string[] } | { error: string } {
+  if (order.region !== 'international' || event === 'delivery-confirmed') {
+    return { error: 'Customer notifications are available for international orders only.' }
   }
+
+  const notificationOrder = toNotifyOrder(order)
+
   if (event === 'international-quote') {
-    if (order.region !== 'international' || n.shipping === null || !order.paymentLink) {
+    const cargoCharge = notificationOrder.shipping
+    if (cargoCharge === null || !order.paymentLink) {
       return { error: 'Enter the cargo charge and payment link first.' }
     }
-    return { template: internationalQuote(n, n.shipping, order.paymentLink), parts: [String(n.shipping), order.paymentLink] }
+
+    return {
+      template: internationalQuote(notificationOrder, cargoCharge, order.paymentLink),
+      parts: [String(cargoCharge), order.paymentLink],
+    }
   }
-  if (!order.expectedArrival) return { error: 'Enter the expected arrival first.' }
+
+  if (!order.expectedArrival) {
+    return { error: 'Enter the expected arrival first.' }
+  }
+
   return {
-    template: expectedArrival(n, order.expectedArrival, order.trackingUrl || undefined),
+    template: expectedArrival(
+      notificationOrder,
+      order.expectedArrival,
+      order.trackingUrl || undefined,
+    ),
     parts: [order.expectedArrival, order.trackingUrl],
   }
 }
@@ -74,28 +81,48 @@ type Claim =
   | { state: 'done'; row: NotificationLogRow }
   | { state: 'in-progress'; row: NotificationLogRow }
 
-const delivered = (s: string) => s === 'sent'
+const delivered = (status: string) => status === 'sent'
 
-/**
- * Sends one customer notification at most once per distinct content.
- * The Sheet's Notification Log is claimed first (under a lock), so a double click, a retry
- * or two browser tabs cannot send the same message twice. A retry only re-sends failed channels.
- */
-export async function dispatch(env: Env, event: Sendable, order: SheetOrder): Promise<DispatchResult> {
-  const built = buildMessage(env, event, order)
-  if ('error' in built) return { state: 'failed', whatsapp: { status: 'failed', detail: built.error }, sms: null }
+export async function dispatch(
+  env: Env,
+  event: Sendable,
+  order: SheetOrder,
+): Promise<DispatchResult> {
+  const built = buildMessage(event, order)
+  if ('error' in built) {
+    return {
+      state: 'failed',
+      whatsapp: { status: 'failed', detail: built.error },
+      sms: null,
+    }
+  }
 
-  const key = `${order.reference}|${event}|${(await sha256Hex(built.parts.join('\u0001'))).slice(0, 16)}`
-  const claim = await sheetCall<Claim>(env, 'claimNotification', { key, reference: order.reference, event })
-  if (!claim.ok) return { state: 'log-unavailable', whatsapp: null, sms: { status: 'failed', detail: claim.error } }
+  const contentHash = (await sha256Hex(built.parts.join('\u0001'))).slice(0, 16)
+  const key = `${order.reference}|${event}|${contentHash}`
+  const claim = await sheetCall<Claim>(env, 'claimNotification', {
+    key,
+    reference: order.reference,
+    event,
+  })
 
-  const c = claim.data
-  if (c.state === 'in-progress') return { state: 'in-progress', whatsapp: null, sms: null }
+  if (!claim.ok) {
+    return {
+      state: 'log-unavailable',
+      whatsapp: null,
+      sms: { status: 'failed', detail: claim.error },
+    }
+  }
 
-  const previous = c.state === 'retry' || c.state === 'done' ? c.row : null
-  const needWa = !previous || !delivered(previous.whatsapp.status)
-  const needSms = !previous || !delivered(previous.sms.status)
-  if (!needWa && !needSms) {
+  const claimed = claim.data
+  if (claimed.state === 'in-progress') {
+    return { state: 'in-progress', whatsapp: null, sms: null }
+  }
+
+  const previous = claimed.state === 'retry' || claimed.state === 'done' ? claimed.row : null
+  const needsWhatsApp = !previous || !delivered(previous.whatsapp.status)
+  const needsSms = !previous || !delivered(previous.sms.status)
+
+  if (!needsWhatsApp && !needsSms) {
     return {
       state: 'already-sent',
       whatsapp: { status: 'sent', detail: previous?.whatsapp.detail ?? '' },
@@ -105,13 +132,24 @@ export async function dispatch(env: Env, event: Sendable, order: SheetOrder): Pr
 
   const to = recipient(order)
   const [whatsapp, sms] = await Promise.all([
-    needWa ? sendWhatsApp(env, event, to, built.template) : Promise.resolve<ChannelResult>({ status: 'sent', detail: previous?.whatsapp.detail ?? '' }),
-    needSms ? sendSms(env, event, to, built.template) : Promise.resolve<ChannelResult>({ status: 'sent', detail: previous?.sms.detail ?? '' }),
+    needsWhatsApp
+      ? sendWhatsApp(env, event, to, built.template)
+      : Promise.resolve<ChannelResult>({
+          status: 'sent',
+          detail: previous?.whatsapp.detail ?? '',
+        }),
+    needsSms
+      ? sendSms(env, event, to, built.template)
+      : Promise.resolve<ChannelResult>({
+          status: 'sent',
+          detail: previous?.sms.detail ?? '',
+        }),
   ])
 
   await sheetCall(env, 'recordNotification', { key, whatsapp, sms })
 
   const anySent = delivered(whatsapp.status) || delivered(sms.status)
   const allSent = delivered(whatsapp.status) && delivered(sms.status)
+
   return { state: allSent ? 'sent' : anySent ? 'partial' : 'failed', whatsapp, sms }
 }
