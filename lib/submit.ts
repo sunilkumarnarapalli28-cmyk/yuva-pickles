@@ -19,6 +19,8 @@ export interface SubmitResult {
   message?: string
   order?: OrderRecord
   duplicate?: boolean
+  referenceConflict?: boolean
+  trackingSaved?: boolean
   quoteChanged?: { deliveryCharge: number | null }
 }
 
@@ -27,6 +29,7 @@ interface OrderApiResponse {
   code?: string
   error?: string
   duplicate?: boolean
+  trackingSaved?: boolean
   order?: OrderRecord
   charge?: number | null
   deliveryCharge?: number | null
@@ -34,6 +37,7 @@ interface OrderApiResponse {
 
 export async function submitIndiaOrder(args: {
   reference: string
+  trackingToken?: string
   customer: CustomerDetails
   items: OrderItemInput[]
   expectedDelivery: number | null
@@ -57,6 +61,10 @@ export async function submitIndiaOrder(args: {
 
     const data = (await response.json().catch(() => null)) as OrderApiResponse | null
 
+    if (response.status === 409 && data?.code === 'reference_conflict') {
+      return { mode: 'failed', referenceConflict: true, message: data.error }
+    }
+
     if (response.status === 409 && data?.code === 'quote_changed') {
       return {
         mode: 'failed',
@@ -68,7 +76,9 @@ export async function submitIndiaOrder(args: {
     }
 
     if (response.ok && data?.ok && data.order) {
-      return { mode: 'sent', order: data.order, duplicate: Boolean(data.duplicate) }
+      return {
+        mode: 'sent', order: data.order, duplicate: Boolean(data.duplicate), trackingSaved: data.trackingSaved === true,
+      }
     }
 
     return {

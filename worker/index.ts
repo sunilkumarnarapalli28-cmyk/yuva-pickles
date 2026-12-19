@@ -6,7 +6,7 @@ import {
   handleInternationalQuote,
   handleInternationalStatus,
 } from './international'
-import { handleCreateOrder, handleShippingRate } from './orders'
+import { handleCreateOrder, handleIndiaOrderStatus, handleShippingRate } from './orders'
 import { handleOwner } from './owner'
 
 export default {
@@ -22,6 +22,9 @@ export default {
       try {
         if (path === '/api/orders' && request.method === 'POST') {
           return await handleCreateOrder(request, env)
+        }
+        if (path === '/api/orders/status' && request.method === 'POST') {
+          return await handleIndiaOrderStatus(request, env)
         }
         if (path === '/api/shipping-rate' && request.method === 'POST') {
           return await handleShippingRate(request, env)

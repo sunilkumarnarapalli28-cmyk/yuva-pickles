@@ -1,18 +1,16 @@
 'use client'
 
-import Image from 'next/image'
 import Link from 'next/link'
 import { CheckCircle2Icon, InfoIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { useCart } from '@/components/cart-provider'
 import { useCheckout } from '@/components/checkout-provider'
 import { NotificationPreview } from '@/components/notification-preview'
-import { integrations, isPaymentFormReady, isUpiReady } from '@/config/integrations'
+import { UpiOrderPayment } from '@/components/upi-order-payment'
 import { whatsappUrl } from '@/config/site'
 import { orderReceived, toNotifyOrder } from '@/lib/notifications'
 import { inr } from '@/lib/pricing'
 import { deliveryServices } from '@/lib/shipping'
-import { paymentReportedUrl } from '@/lib/submit'
 
 export function OrderView() {
   const { ready, lastOrder, setLastOrder } = useCheckout()
@@ -34,7 +32,7 @@ export function OrderView() {
     )
   }
 
-  const { order, submit, handoffUrl } = lastOrder
+  const { order, submit, handoffUrl, trackingUrl } = lastOrder
   const draft = submit.mode === 'draft'
   const intl = order.region === 'international'
   const deliveryLabel = intl
@@ -43,16 +41,7 @@ export function OrderView() {
       ? deliveryServices[order.deliveryService]
       : 'Delivery'
 
-  const payable = !intl && submit.mode === 'sent' && order.total !== null
-  const upi = integrations.upi
-  const upiReady = isUpiReady()
-
-  const upiLink =
-    payable && upiReady
-      ? `upi://pay?pa=${encodeURIComponent(upi.upiId)}&pn=${encodeURIComponent(upi.payeeName)}&am=${order.total}&cu=INR&tn=${encodeURIComponent(order.reference)}`
-      : null
-  const paidUrl =
-    payable && order.total !== null ? paymentReportedUrl(order.reference, order.total) : null
+  const payable = !intl && submit.mode === 'sent' && order.total !== null && order.status === 'Awaiting payment'
 
   return (
     <div className="mx-auto flex max-w-3xl flex-col gap-6">
@@ -141,52 +130,22 @@ export function OrderView() {
           </div>
         )}
 
-        {!intl && !payable && (
+        {trackingUrl && (
+          <Button render={<Link href={trackingUrl} />}>Open private order link</Button>
+        )}
+
+        {!trackingUrl && !intl && !payable && (
           <p className="text-sm leading-relaxed">
             {draft
               ? 'This is a price preview. Payment will be available for saved orders once checkout is enabled.'
-              : 'Payment is available once the delivery charge and final total are confirmed.'}
+              : order.total === null
+                ? 'Payment is available once the delivery charge and final total are confirmed.'
+                : 'Contact Sunil if you have a question about this payment.'}
           </p>
         )}
 
-        {payable && !upiReady && (
-          <p className="text-sm leading-relaxed text-muted-foreground">
-            UPI payment is currently unavailable.
-          </p>
-        )}
-
-        {payable && upiReady && (
-          <div className="flex flex-col items-start gap-4 sm:flex-row">
-            <Image
-              src={upi.qrImagePath}
-              alt={`UPI QR code for ${upi.payeeName}`}
-              width={180}
-              height={180}
-              className="rounded-lg border"
-            />
-            <div className="flex flex-col gap-3 text-sm">
-              <p>
-                Pay <strong>{inr(order.total ?? 0)}</strong> to <strong>{upi.upiId}</strong> and add{' '}
-                <span className="font-mono">{order.reference}</span> as the payment note.
-              </p>
-              {upiLink && (
-                <Button className="h-11" render={<a href={upiLink} />}>Pay with UPI app</Button>
-              )}
-              {paidUrl && isPaymentFormReady() ? (
-                <Button
-                  variant="outline"
-                  className="h-11"
-                  render={<a href={paidUrl} target="_blank" rel="noopener noreferrer" />}
-                >
-                  I&apos;ve paid
-                </Button>
-              ) : (
-                <p className="text-muted-foreground">
-                  After paying, message Sunil on WhatsApp with your order reference.
-                </p>
-              )}
-            </div>
-          </div>
+        {!trackingUrl && payable && order.total !== null && (
+          <UpiOrderPayment reference={order.reference} total={order.total} />
         )}
       </section>
 
