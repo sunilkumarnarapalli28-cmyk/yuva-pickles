@@ -17,8 +17,6 @@ export const siteConfig = {
 
   business: {
     shippingOrigin: 'Visakhapatnam, Andhra Pradesh',
-    shopAddress: process.env.NEXT_PUBLIC_SHOP_ADDRESS?.trim() ?? '',
-    fssaiNumber: process.env.NEXT_PUBLIC_FSSAI_NUMBER?.trim() ?? '',
   },
 
   limits: {

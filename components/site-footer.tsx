@@ -4,7 +4,9 @@ import { siteConfig, whatsappUrl } from '@/config/site'
 import { navLinks } from '@/config/nav'
 
 export function SiteFooter() {
-  const { shippingOrigin, shopAddress, fssaiNumber } = siteConfig.business
+  const { shippingOrigin } = siteConfig.business
+  const shopAddress = process.env.NEXT_PUBLIC_SHOP_ADDRESS?.trim() ?? ''
+  const fssaiNumber = process.env.NEXT_PUBLIC_FSSAI_NUMBER?.trim() ?? ''
 
   return (
     <footer id="contact" className="mt-16 bg-primary text-primary-foreground">
