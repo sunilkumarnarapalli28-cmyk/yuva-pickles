@@ -8,8 +8,21 @@ import {
 } from './international'
 import { handleCreateOrder, handleIndiaOrderStatus, handleShippingRate } from './orders'
 import { handleOwner } from './owner'
+import { handleRazorpayTestCheckout, handleRazorpayTestConfirmation } from './razorpay-test'
+import {
+  handleRazorpayLiveCheckout, handleRazorpayLiveConfirmation, handleRazorpayLiveWebhook,
+  recordRazorpayLiveReceipt, type RazorpayLiveReceipt,
+} from './razorpay-live'
 
 export default {
+  async queue(batch: { messages: readonly { body: RazorpayLiveReceipt; ack(): void; retry(): void }[] }, env: Env) {
+    for (const message of batch.messages) {
+      const result = await recordRazorpayLiveReceipt(env, message.body)
+      if (result) message.ack()
+      else message.retry()
+    }
+  },
+
   async fetch(
     request: Request,
     env: Env,
@@ -25,6 +38,21 @@ export default {
         }
         if (path === '/api/orders/status' && request.method === 'POST') {
           return await handleIndiaOrderStatus(request, env)
+        }
+        if (path === '/api/orders/razorpay-test/checkout' && request.method === 'POST') {
+          return await handleRazorpayTestCheckout(request, env)
+        }
+        if (path === '/api/orders/razorpay-test/confirm' && request.method === 'POST') {
+          return await handleRazorpayTestConfirmation(request, env)
+        }
+        if (path === '/api/orders/razorpay-live/checkout' && request.method === 'POST') {
+          return await handleRazorpayLiveCheckout(request, env)
+        }
+        if (path === '/api/orders/razorpay-live/confirm' && request.method === 'POST') {
+          return await handleRazorpayLiveConfirmation(request, env)
+        }
+        if (path === '/api/razorpay/webhook' && request.method === 'POST') {
+          return await handleRazorpayLiveWebhook(request, env)
         }
         if (path === '/api/shipping-rate' && request.method === 'POST') {
           return await handleShippingRate(request, env)

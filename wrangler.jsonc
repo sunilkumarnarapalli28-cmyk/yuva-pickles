@@ -11,6 +11,17 @@
     "run_worker_first": ["/api/*"]
   },
   "previews": {},
+  "queues": {
+    "producers": [{ "queue": "yuva-razorpay-payments", "binding": "RAZORPAY_PAYMENT_EVENTS" }],
+    "consumers": [{
+      "queue": "yuva-razorpay-payments",
+      "max_batch_size": 1,
+      "max_concurrency": 1,
+      "max_retries": 25,
+      "retry_delay": 300,
+      "dead_letter_queue": "yuva-razorpay-payments-review"
+    }]
+  },
   "vars": {
     "SITE_URL": "https://yuva-pickles.yuvapickles.workers.dev"
   }

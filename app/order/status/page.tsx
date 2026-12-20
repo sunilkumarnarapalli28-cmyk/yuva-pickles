@@ -4,6 +4,7 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import useSWR from 'swr'
 import { Button } from '@/components/ui/button'
+import { RazorpayCheckoutPayment } from '@/components/razorpay-test-payment'
 import { UpiOrderPayment } from '@/components/upi-order-payment'
 import { whatsappUrl } from '@/config/site'
 import { INDIA_REFERENCE_PATTERN, ORDER_TRACKING_TOKEN_PATTERN, REFERENCE_PATTERN, type IndiaOrderStatus } from '@/lib/orders'
@@ -33,11 +34,20 @@ async function loadStatus([reference, trackingToken]: StatusKey) {
   const result = (await response.json().catch(() => null)) as {
     ok?: boolean
     tracking?: IndiaOrderStatus | InternationalStatus
+    razorpayTest?: boolean
+    razorpayLive?: 'available' | 'paused'
   } | null
   if (!response.ok || !result?.ok || !result.tracking) {
     throw new Error('The order status is temporarily unavailable.')
   }
-  if (india && 'paymentStatus' in result.tracking) return { ...result.tracking, region: 'india' as const }
+  if (india && 'paymentStatus' in result.tracking) {
+    return {
+      ...result.tracking,
+      region: 'india' as const,
+      razorpayTest: result.razorpayTest === true,
+      razorpayAvailability: result.razorpayLive,
+    }
+  }
   if (!india && 'cargoCharge' in result.tracking) return { ...result.tracking, region: 'international' as const }
   throw new Error('The order status is temporarily unavailable.')
 }
@@ -136,16 +146,28 @@ export default function OrderStatusPage() {
             <p className="text-sm text-muted-foreground">Please wait until Sunil confirms the delivery charge before paying.</p>
           )}
           {order.region === 'india' && order.paymentStatus === 'Paid' && (
-            <p className="text-sm text-muted-foreground">Sunil has verified your payment.</p>
+            <p className="text-sm text-muted-foreground">{order.razorpayTest ? 'Razorpay confirmed your test payment.' : 'Your payment has been confirmed.'}</p>
+          )}
+          {order.region === 'india' && order.paymentStatus === 'Payment needs review' && (
+            <p className="text-sm text-muted-foreground">Your payment needs review. Keep this private link and contact Sunil before making another payment.</p>
           )}
         </section>
       )}
 
       {order?.region === 'india' && !error && order.paymentStatus === 'Awaiting payment' && order.total !== null &&
         ['awaiting payment', 'order requested', 'delivery charge pending', ''].includes(order.status.trim().toLowerCase()) && (
-        <section className="flex flex-col gap-4 rounded-xl border bg-card p-5" aria-labelledby="upi-heading">
-          <h2 id="upi-heading" className="font-display text-xl font-semibold">Pay by UPI</h2>
-          <UpiOrderPayment reference={order.reference} total={order.total} />
+        <section className="flex flex-col gap-4 rounded-xl border bg-card p-5" aria-labelledby="payment-heading">
+          <h2 id="payment-heading" className="font-display text-xl font-semibold">
+            {order.razorpayTest ? 'Test payment' : order.razorpayAvailability ? 'Payment' : 'Pay by UPI'}
+          </h2>
+          {order.razorpayTest || order.razorpayAvailability === 'available' ? (
+            <RazorpayCheckoutPayment
+              key={key[1]} reference={order.reference} trackingToken={key[1]}
+              mode={order.razorpayTest ? 'test' : 'live'} onPaid={() => void mutate()}
+            />
+          ) : order.razorpayAvailability === 'paused' ? (
+            <p className="text-sm text-muted-foreground">Online payment is temporarily unavailable for this order. Check back or contact Sunil.</p>
+          ) : <UpiOrderPayment reference={order.reference} total={order.total} />}
         </section>
       )}
 

@@ -2,6 +2,8 @@ import { sheetConfigured, type Env } from './env'
 import { resolveDelivery } from './delivery'
 import { cleanText, fail, json, readJson, sameOrigin, sha256Hex } from './http'
 import { sheetCall } from './sheets'
+import { getRazorpayTestCredentials } from './razorpay-test'
+import { enrollNewRazorpayLiveOrders, razorpayLiveAvailability } from './razorpay-live'
 import { buildOrder, INDIA_REFERENCE_PATTERN, itemsSummary, ORDER_TRACKING_TOKEN_PATTERN, type IndiaOrderStatus } from '../lib/orders'
 import { priceItems } from '../lib/order-pricing'
 import { indianMobile } from '../lib/phone'
@@ -36,7 +38,19 @@ export async function handleIndiaOrderStatus(request: Request, env: Env): Promis
   if (!saved.ok) return fail('Order status is temporarily unavailable.', 502)
   if (!saved.data.found || !saved.data.order) return fail('Order not found.', 404)
 
-  return json({ ok: true, tracking: saved.data.order })
+  return json({
+    ok: true,
+    tracking: saved.data.order,
+    razorpayTest: Boolean(getRazorpayTestCredentials(request, env)),
+    razorpayLive: razorpayLiveAvailability(request, env, reference, saved.data.order.razorpayLive === true),
+  })
+}
+
+function checkoutDelivery(request: Request, env: Env, pin: string, totals: Parameters<typeof resolveDelivery>[2], service?: Parameters<typeof resolveDelivery>[3]) {
+  if (getRazorpayTestCredentials(request, env)) {
+    return Promise.resolve({ charge: service === 'express' ? null : 60, source: 'manual' as const })
+  }
+  return resolveDelivery(env, pin, totals, service)
 }
 
 /** POST /api/shipping-rate */
@@ -54,8 +68,8 @@ export async function handleShippingRate(request: Request, env: Env): Promise<Re
 
   if (body.includeOptions === true) {
     const [surface, express] = await Promise.all([
-      resolveDelivery(env, pin, priced.totals, 'surface'),
-      resolveDelivery(env, pin, priced.totals, 'express'),
+      checkoutDelivery(request, env, pin, priced.totals, 'surface'),
+      checkoutDelivery(request, env, pin, priced.totals, 'express'),
     ])
 
     return json({
@@ -65,7 +79,7 @@ export async function handleShippingRate(request: Request, env: Env): Promise<Re
     })
   }
 
-  const quote = await resolveDelivery(env, pin, priced.totals)
+  const quote = await checkoutDelivery(request, env, pin, priced.totals)
   return json({ ok: true, charge: quote.charge, source: quote.source })
 }
 
@@ -129,7 +143,7 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
     return fail('Choose a valid delivery service.')
   }
 
-  const quote = await resolveDelivery(env, details.postal.trim(), priced.totals, service)
+  const quote = await checkoutDelivery(request, env, details.postal.trim(), priced.totals, service)
 
   const expressUnavailable = service === 'express' && quote.charge === null
   if (trackingTokenHash && (expressUnavailable || quote.charge !== expected)) {
@@ -169,7 +183,10 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
   })
 
   const items = itemsSummary(order)
-  const saved = await sheetCall<SavedIndiaOrder>(env, trackingTokenHash ? 'createTrackedIndiaOrder' : 'createIndiaOrder', {
+  let action = trackingTokenHash ? 'createTrackedIndiaOrder' : 'createIndiaOrder'
+  if (getRazorpayTestCredentials(request, env)) action = 'createRazorpayTestIndiaOrder'
+  else if (trackingTokenHash && enrollNewRazorpayLiveOrders(request, env)) action = 'createRazorpayLiveIndiaOrder'
+  const saved = await sheetCall<SavedIndiaOrder>(env, action, {
     order: {
       reference: order.reference,
       createdAt: order.createdAt,

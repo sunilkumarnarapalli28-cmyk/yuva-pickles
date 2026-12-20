@@ -46,6 +46,13 @@ var ALIASES = {
   notes: ['internalnotes'],
   trackingTokenHash: ['websitetrackingtokenhash'],
   paymentStatus: ['paymentstatus'],
+  razorpayTestOrder: ['razorpaytestorder'],
+  razorpayTestPaymentId: ['razorpaytestpaymentid'],
+  razorpayLiveEnabled: ['razorpaylivecheckout'],
+  razorpayLiveOrder: ['razorpayliveorder'],
+  razorpayLivePayment: ['razorpaylivepaymentrecord'],
+  razorpayLivePaymentId: ['razorpaylivepaymentid'],
+  razorpayLiveEventId: ['razorpaylivewebhookeventid'],
   indiaTrackingTokenHash: ['indiatrackingtokenhash']
 };
 
@@ -59,6 +66,13 @@ var TITLES = {
   notes: 'Internal notes',
   trackingTokenHash: 'Website tracking token hash',
   paymentStatus: 'Payment status',
+  razorpayTestOrder: 'Razorpay test order',
+  razorpayTestPaymentId: 'Razorpay test payment ID',
+  razorpayLiveEnabled: 'Razorpay live checkout',
+  razorpayLiveOrder: 'Razorpay live order',
+  razorpayLivePayment: 'Razorpay live payment record',
+  razorpayLivePaymentId: 'Razorpay live payment ID',
+  razorpayLiveEventId: 'Razorpay live webhook event ID',
   indiaTrackingTokenHash: 'India tracking token hash'
 };
 
@@ -92,6 +106,14 @@ function doPost(e) {
     var handlers = {
       createIndiaOrder: createIndiaOrder,
       createTrackedIndiaOrder: createTrackedIndiaOrder,
+      createRazorpayTestIndiaOrder: createRazorpayTestIndiaOrder,
+      getRazorpayTestOrder: getRazorpayTestOrder,
+      bindRazorpayTestOrder: bindRazorpayTestOrder,
+      recordRazorpayTestPayment: recordRazorpayTestPayment,
+      createRazorpayLiveIndiaOrder: createRazorpayLiveIndiaOrder,
+      getRazorpayLiveOrder: getRazorpayLiveOrder,
+      bindRazorpayLiveOrder: bindRazorpayLiveOrder,
+      recordRazorpayLivePayment: recordRazorpayLivePayment,
       getIndiaOrderStatus: getIndiaOrderStatus,
       createInternationalOrder: createInternationalOrder,
       getInternationalOrderStatus: getInternationalOrderStatus,
@@ -162,7 +184,9 @@ function createIndiaOrder(p) {
   if (!isInt_(o.subtotal) || o.subtotal < 0) throw new Error('Invalid item subtotal.');
   var charge = o.deliveryCharge === null || o.deliveryCharge === undefined ? null : o.deliveryCharge;
   if (charge !== null && (!isInt_(charge) || charge < 0)) throw new Error('Invalid delivery charge.');
-  var trackingHash = p.action === 'createTrackedIndiaOrder' ? indiaTrackingHash_(o.trackingTokenHash) : '';
+  var liveCheckout = p.action === 'createRazorpayLiveIndiaOrder';
+  var tracked = p.action === 'createTrackedIndiaOrder' || p.action === 'createRazorpayTestIndiaOrder' || liveCheckout;
+  var trackingHash = tracked ? indiaTrackingHash_(o.trackingTokenHash) : '';
   var text = {
     createdAt: clip_(o.createdAt, 40),
     name: clip_(o.name, 120),
@@ -213,6 +237,7 @@ function createIndiaOrder(p) {
       putText_(sheet, row, ensureColumn_(sheet, cols, 'indiaTrackingTokenHash'), trackingHash);
       putText_(sheet, row, ensureColumn_(sheet, cols, 'paymentStatus'), 'Awaiting payment');
     }
+    if (liveCheckout) putText_(sheet, row, ensureColumn_(sheet, cols, 'razorpayLiveEnabled'), 'Enabled');
     copyTotalFormula_(sheet, cols, row);
     SpreadsheetApp.flush();
     putText_(sheet, row, cols.reference, reference);
@@ -230,6 +255,104 @@ function indiaTrackingHash_(value) {
 
 function createTrackedIndiaOrder(p) {
   return createIndiaOrder(p);
+}
+
+function assertRazorpayTestSheet_() {
+  if (PropertiesService.getScriptProperties().getProperty('RAZORPAY_TEST_SHEET') !== 'true') {
+    throw new Error('Razorpay test operations require a separate test Sheet.');
+  }
+}
+
+// Run once in the new test project with the test spreadsheet ID in Script properties.
+function setupRazorpayTestSheet() {
+  assertRazorpayTestSheet_();
+  var spreadsheet = openYuvaSheet_();
+  var sheet = spreadsheet.getSheetByName(TAB_INDIA) || spreadsheet.insertSheet(TAB_INDIA);
+  if (sheet.getLastRow() === 0) {
+    var headers = [
+      'Reference', 'Created at', 'Name', 'Phone', 'Email', 'Address', 'City', 'State',
+      'PIN code', 'Items', 'Subtotal', 'Delivery charge (INR)', 'Status', 'Payment status',
+      'Expected arrival', 'India tracking token hash', 'Razorpay test order', 'Razorpay test payment ID'
+    ];
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+    sheet.setFrozenRows(1);
+  }
+  setupSheet();
+}
+
+function createRazorpayTestIndiaOrder(p) {
+  assertRazorpayTestSheet_();
+  return createIndiaOrder(p);
+}
+
+function razorpayTestRow_(p) {
+  assertRazorpayTestSheet_();
+  var tracking = getIndiaOrderStatus(p);
+  if (!tracking.found) return null;
+  var loc = locate_(tracking.order.reference);
+  var payable = tracking.order.paymentStatus === 'Awaiting payment' &&
+    ['awaitingpayment', 'orderrequested', 'deliverychargepending', ''].indexOf(norm_(tracking.order.status)) !== -1;
+  var amount = tracking.order.total === null ? null : Math.round(tracking.order.total * 100);
+  var cell = loc.cols.razorpayTestOrder
+    ? String(loc.sheet.getRange(loc.row, loc.cols.razorpayTestOrder).getValue())
+    : '';
+  return { loc: loc, payable: payable, amount: amount, binding: cell ? JSON.parse(cell) : null };
+}
+
+function razorpayTestState_(row) {
+  if (!row) return { found: false };
+  return {
+    found: true,
+    payable: row.payable && (!row.binding || row.amount === row.binding.amount),
+    amount: row.binding ? row.binding.amount : row.amount,
+    orderId: row.binding ? row.binding.orderId : ''
+  };
+}
+
+function getRazorpayTestOrder(p) {
+  return razorpayTestState_(razorpayTestRow_(p));
+}
+
+function bindRazorpayTestOrder(p) {
+  if (!/^order_[a-zA-Z0-9]+$/.test(String(p.candidate)) || !isInt_(p.amount) || p.amount < 100) {
+    throw new Error('Invalid Razorpay test order.');
+  }
+  return withLock_(function () {
+    var row = razorpayTestRow_(p);
+    if (row && row.payable && row.amount === p.amount && !row.binding) {
+      var col = ensureColumn_(row.loc.sheet, row.loc.cols, 'razorpayTestOrder');
+      row.binding = { orderId: p.candidate, amount: p.amount };
+      putText_(row.loc.sheet, row.loc.row, col, JSON.stringify(row.binding));
+      SpreadsheetApp.flush();
+    }
+    return razorpayTestState_(row);
+  });
+}
+
+function recordRazorpayTestPayment(p) {
+  if (!/^pay_[a-zA-Z0-9]+$/.test(String(p.paymentId))) throw new Error('Invalid Razorpay test payment.');
+  return withLock_(function () {
+    var row = razorpayTestRow_(p);
+    if (!row || !row.binding || row.binding.orderId !== p.orderId || row.binding.amount !== p.amount || row.amount !== p.amount) {
+      return { paid: false };
+    }
+    var loc = row.loc;
+    var paymentCol = ensureColumn_(loc.sheet, loc.cols, 'razorpayTestPaymentId');
+    var recordedId = String(loc.sheet.getRange(loc.row, paymentCol).getValue());
+    if (recordedId && recordedId !== p.paymentId) throw new Error('A different payment is already recorded.');
+    if (!recordedId && !row.payable) return { paid: false };
+    if (!recordedId) {
+      putText_(loc.sheet, loc.row, paymentCol, p.paymentId);
+      SpreadsheetApp.flush();
+    }
+    var status = norm_(loc.sheet.getRange(loc.row, loc.cols.status).getValue());
+    if (['awaitingpayment', 'orderrequested', 'deliverychargepending', ''].indexOf(status) !== -1) {
+      putText_(loc.sheet, loc.row, loc.cols.status, 'Paid');
+    }
+    putText_(loc.sheet, loc.row, ensureColumn_(loc.sheet, loc.cols, 'paymentStatus'), 'Paid');
+    SpreadsheetApp.flush();
+    return { paid: true };
+  });
 }
 
 function getIndiaOrderStatus(p) {
@@ -250,7 +373,10 @@ function getIndiaOrderStatus(p) {
   var expectedArrival = loc.cols.expectedArrival
     ? loc.sheet.getRange(loc.row, loc.cols.expectedArrival).getDisplayValue().trim()
     : '';
-  var paymentStatus = payment === 'paid' || status === 'paid' ? 'Paid'
+  var liveOrder = loc.cols.razorpayLiveOrder && Boolean(loc.sheet.getRange(loc.row, loc.cols.razorpayLiveOrder).getValue());
+  var liveEnrolled = loc.cols.razorpayLiveEnabled && norm_(loc.sheet.getRange(loc.row, loc.cols.razorpayLiveEnabled).getValue()) === 'enabled';
+  var paymentStatus = payment === 'paymentneedsreview' ? 'Payment needs review'
+    : payment === 'paid' || status === 'paid' ? 'Paid'
     : status === 'cancelled' ? 'Cancelled'
     : payment === 'paymentreported' || status === 'paymentreported' ? 'Payment reported'
     : order.total === null ? 'Awaiting total'
@@ -264,6 +390,7 @@ function getIndiaOrderStatus(p) {
     total: order.total,
     status: order.status,
     paymentStatus: paymentStatus,
+    razorpayLive: Boolean(liveOrder || liveEnrolled),
     expectedArrival: expectedArrival
   } };
 }
