@@ -93,7 +93,8 @@ export interface IndiaOrderStatus {
   total: number | null
   expectedArrival: string
   status: string
-  paymentStatus: 'Paid' | 'Cancelled' | 'Payment reported' | 'Awaiting total' | 'Awaiting payment'
+  paymentStatus: 'Paid' | 'Cancelled' | 'Payment reported' | 'Payment needs review' | 'Awaiting total' | 'Awaiting payment'
+  razorpayLive?: boolean
 }
 
 export function privateOrderPath(reference: string, trackingToken: string): string {

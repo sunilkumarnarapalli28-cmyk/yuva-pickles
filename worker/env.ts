@@ -1,3 +1,5 @@
+import type { RazorpayLiveReceipt } from './razorpay-live'
+
 /**
  * Everything the Worker reads from its environment. Secrets are set with
  * `wrangler secret put NAME` (or the Cloudflare dashboard) and never appear in the repo.
@@ -16,6 +18,17 @@ export interface Env {
   /** Apps Script web app URL bound to the private order Sheet, and its shared secret. SECRET. */
   SHEETS_WEBHOOK_URL?: string
   SHEETS_WEBHOOK_SECRET?: string
+
+  /** Local Razorpay test credentials. Live keys are rejected by this integration. */
+  RAZORPAY_TEST_KEY_ID?: string
+  RAZORPAY_TEST_KEY_SECRET?: string
+
+  /** Production runtime bindings. Select a single India reference for the first real order. */
+  RAZORPAY_LIVE_KEY_ID?: string
+  RAZORPAY_LIVE_KEY_SECRET?: string
+  RAZORPAY_LIVE_WEBHOOK_SECRET?: string
+  RAZORPAY_LIVE_CHECKOUT?: string
+  RAZORPAY_PAYMENT_EVENTS?: { send(message: RazorpayLiveReceipt): Promise<void> }
 
   /** Delhivery One. Not verified for Sunil's account yet. */
   DELHIVERY_TOKEN?: string
