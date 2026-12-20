@@ -465,6 +465,7 @@ export function CheckoutView() {
                     value={details.state}
                     onChange={(event) => setField('state', event.target.value)}
                     aria-invalid={Boolean(errors.state)}
+                    aria-describedby={errors.state ? 'err-state' : undefined}
                     autoComplete="address-level1"
                     className="h-11 w-full rounded-lg border border-input bg-background px-2.5 text-sm focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
                   >
@@ -474,7 +475,7 @@ export function CheckoutView() {
                     ))}
                   </select>
                   {errors.state && (
-                    <p className="text-xs font-medium text-destructive" role="alert">{errors.state}</p>
+                    <p id="err-state" className="text-xs font-medium text-destructive" role="alert">{errors.state}</p>
                   )}
                 </div>
               ) : (
@@ -579,39 +580,13 @@ export function CheckoutView() {
               </section>
             )}
 
-            <div className="flex flex-col gap-2 sm:flex-row">
-              <Button
-                variant="outline"
-                size="lg"
-                className="h-12"
-                onClick={() => setStep('details')}
-                disabled={submitting}
-              >
-                Back
-              </Button>
-              <Button
-                size="lg"
-                className="h-12 flex-1 text-base"
-                onClick={place}
-                disabled={submitting || totals.count === 0 || checkingRate || expressUnavailable}
-              >
-                {(submitting || checkingRate) && <Loader2Icon className="animate-spin" />}
-                {submitting
-                  ? 'Submitting...'
-                  : checkingRate
-                    ? 'Checking delivery charge...'
-                    : region === 'india'
-                      ? 'Submit order request'
-                      : 'Request shipping quote'}
-              </Button>
-            </div>
           </div>
         )}
       </div>
 
-      <aside className="flex flex-col gap-4 lg:sticky lg:top-24 lg:self-start">
+      <aside aria-labelledby="checkout-summary" className="flex flex-col gap-4 lg:sticky lg:top-24 lg:col-start-2 lg:row-span-2 lg:row-start-1 lg:self-start">
         <div className="rounded-xl border bg-card p-4">
-          <h2 className="mb-3 font-display text-lg font-semibold">Order summary</h2>
+          <h2 id="checkout-summary" className="mb-3 font-display text-lg font-semibold">Order summary</h2>
           <ul className="mb-4 flex flex-col gap-1.5 text-sm text-muted-foreground">
             {availableLines.map((line) => (
               <li key={line.key} className="flex justify-between gap-3">
@@ -646,15 +621,17 @@ export function CheckoutView() {
             </fieldset>
           )}
 
-          <OrderTotals
-            totals={totals}
-            delivery={delivery}
-            pendingLabel={region === 'international' ? 'Cargo quote pending' : undefined}
-            showTotal
-          />
+          <div aria-live="polite">
+            <OrderTotals
+              totals={totals}
+              delivery={delivery}
+              pendingLabel={region === 'international' ? 'Cargo quote pending' : undefined}
+              showTotal
+            />
+          </div>
 
           {checkingRate && (
-            <p className="mt-3 text-xs text-muted-foreground">
+            <p className="mt-3 text-xs text-muted-foreground" role="status">
               Checking the delivery charge for PIN {pin}...
             </p>
           )}
@@ -671,20 +648,47 @@ export function CheckoutView() {
 
         </div>
 
-        <Button
-          variant="outline"
-          className="h-10"
-          render={
-            <a
-              href={whatsappUrl('Hi YUVA, I need help with my order.')}
-              target="_blank"
-              rel="noopener noreferrer"
-            />
-          }
+        <a
+          href={whatsappUrl('Hi YUVA, I need help with my order.')}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="self-start rounded-sm text-sm text-muted-foreground underline underline-offset-4 focus-visible:outline-2"
         >
           Questions? Chat on WhatsApp
-        </Button>
+        </a>
       </aside>
+
+      {step === 'review' && (
+        <div className="flex flex-col gap-2 sm:flex-row lg:col-start-1 lg:row-start-2">
+          <Button
+            variant="outline"
+            size="lg"
+            className="h-12"
+            onClick={() => {
+              setStep('details')
+              window.scrollTo({ top: 0, behavior: 'smooth' })
+            }}
+            disabled={submitting}
+          >
+            Back
+          </Button>
+          <Button
+            size="lg"
+            className="h-12 flex-1 text-base"
+            onClick={place}
+            disabled={submitting || totals.count === 0 || checkingRate || expressUnavailable}
+          >
+            {(submitting || checkingRate) && <Loader2Icon className="animate-spin" />}
+            {submitting
+              ? 'Submitting…'
+              : checkingRate
+                ? 'Checking delivery charge…'
+                : region === 'international'
+                  ? 'Request shipping quote'
+                  : delivery === null ? 'Submit order request' : 'Place order'}
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

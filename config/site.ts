@@ -1,6 +1,4 @@
-/**
- * Business-level settings. Edit here; nothing in the UI hard-codes these values.
- */
+/** Business settings and public contact details for the storefront. */
 export const siteConfig = {
   name: 'YUVA Homemade Pickles',
   shortName: 'YUVA',
@@ -8,19 +6,19 @@ export const siteConfig = {
   description:
     'Homemade veg and non-veg pickles, snacks and sweets from YUVA. Freshly made when you order, shipped across India and abroad.',
 
-  /** While true: shows the draft banner, adds noindex, and keeps live services off. */
+  /** Review mode keeps search indexing off. Checkout is configured separately. */
   draftMode: true,
 
   contact: {
-    whatsappNumber: '918184897219', // digits only, with country code
+    whatsappNumber: '918184897219',
     whatsappDisplay: '+91 8184897219',
     email: 'sunilkumarnarapalli28@gmail.com',
   },
 
-  /** Clearly marked placeholders for details Sunil has not supplied yet. */
-  placeholders: {
-    shopAddress: '[Shop address to be added]',
-    fssaiNumber: '[FSSAI licence number to be added]',
+  business: {
+    shippingOrigin: 'Visakhapatnam, Andhra Pradesh',
+    shopAddress: process.env.NEXT_PUBLIC_SHOP_ADDRESS?.trim() ?? '',
+    fssaiNumber: process.env.NEXT_PUBLIC_FSSAI_NUMBER?.trim() ?? '',
   },
 
   limits: {
