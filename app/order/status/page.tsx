@@ -4,10 +4,12 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import useSWR from 'swr'
 import { Button } from '@/components/ui/button'
+import { useCheckout } from '@/components/checkout-provider'
 import { RazorpayCheckoutPayment } from '@/components/razorpay-test-payment'
 import { UpiOrderPayment } from '@/components/upi-order-payment'
 import { whatsappUrl } from '@/config/site'
-import { INDIA_REFERENCE_PATTERN, ORDER_TRACKING_TOKEN_PATTERN, REFERENCE_PATTERN, type IndiaOrderStatus } from '@/lib/orders'
+import { INDIA_REFERENCE_PATTERN, ORDER_TRACKING_TOKEN_PATTERN, REFERENCE_PATTERN, privateOrderPath, type IndiaOrderStatus } from '@/lib/orders'
+import { indianMobile } from '@/lib/phone'
 import { inr } from '@/lib/pricing'
 
 type StatusKey = readonly [reference: string, trackingToken: string]
@@ -53,6 +55,7 @@ async function loadStatus([reference, trackingToken]: StatusKey) {
 }
 
 export default function OrderStatusPage() {
+  const { lastOrder } = useCheckout()
   const [key, setKey] = useState<StatusKey | null | undefined>(undefined)
   const [copyFeedback, setCopyFeedback] = useState('')
 
@@ -82,6 +85,9 @@ export default function OrderStatusPage() {
   if (!key) return <p className="p-8">Open the private link from your order confirmation.</p>
 
   const india = INDIA_REFERENCE_PATTERN.test(key[0])
+  const mobile = india && lastOrder?.trackingUrl === privateOrderPath(...key)
+    ? indianMobile(lastOrder.order.customer.phone)
+    : null
   const quoteReady = Boolean(order?.region === 'international' && order.cargoCharge !== null && order.total !== null && order.expectedArrival)
   const status = order?.region === 'international' && order.status === 'Request received'
     ? (quoteReady ? 'Your quote is ready' : 'Request received. Waiting for your cargo quote.')
@@ -163,6 +169,7 @@ export default function OrderStatusPage() {
           {order.razorpayTest || order.razorpayAvailability === 'available' ? (
             <RazorpayCheckoutPayment
               key={key[1]} reference={order.reference} trackingToken={key[1]}
+              contact={mobile ? `+91${mobile}` : undefined}
               mode={order.razorpayTest ? 'test' : 'live'} onPaid={() => void mutate()}
             />
           ) : order.razorpayAvailability === 'paused' ? (

@@ -17,6 +17,7 @@ interface CheckoutOptions {
   currency: string
   name: string
   description: string
+  prefill?: { contact: string }
   handler: (payment: PaymentResult) => void
   modal: { ondismiss: () => void }
 }
@@ -43,10 +44,11 @@ async function paymentRequest(mode: 'test' | 'live', path: 'checkout' | 'confirm
   return result
 }
 
-export function RazorpayCheckoutPayment({ reference, trackingToken, mode, onPaid }: {
+export function RazorpayCheckoutPayment({ reference, trackingToken, mode, contact, onPaid }: {
   reference: string
   trackingToken: string
   mode: 'test' | 'live'
+  contact?: string
   onPaid: () => void
 }) {
   const [scriptReady, setScriptReady] = useState(false)
@@ -99,6 +101,7 @@ export function RazorpayCheckoutPayment({ reference, trackingToken, mode, onPaid
         currency: checkout.currency,
         name: 'YUVA Homemade Pickles',
         description: `${mode === 'test' ? 'Test order' : 'Order'} ${reference}`,
+        ...(mode === 'live' && contact ? { prefill: { contact } } : {}),
         handler: (result) => {
           confirming = true
           setPayment(result)
