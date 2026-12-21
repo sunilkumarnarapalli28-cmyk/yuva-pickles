@@ -23,6 +23,9 @@ export interface SheetOrder {
   paymentLink: string
   total: number | null
   status: string
+  paymentStatus?: string
+  indiaWhatsAppConsent?: boolean
+  capturedPaise?: number | null
   expectedArrival: string
   trackingUrl: string
 }

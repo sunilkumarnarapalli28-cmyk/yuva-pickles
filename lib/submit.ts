@@ -41,6 +41,7 @@ export async function submitIndiaOrder(args: {
   customer: CustomerDetails
   items: OrderItemInput[]
   expectedDelivery: number | null
+  whatsappConsent?: boolean
   deliveryService?: DeliveryService
 }): Promise<SubmitResult> {
   const config = integrations.indiaOrders

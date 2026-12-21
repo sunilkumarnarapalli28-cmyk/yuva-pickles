@@ -40,14 +40,17 @@ export function buildMessage(
   order: SheetOrder,
 ): { template: MessageTemplate; parts: string[] } | { error: string } {
   if (event === 'india-arrival') {
-    const { deliveryCharge, expectedArrival, subtotal, total } = order
+    const { deliveryCharge, expectedArrival, total } = order
     if (order.region !== 'india' || !expectedArrival.trim() || deliveryCharge === null || total === null) {
       return { error: 'Enter the arrival date and confirm the delivery charge first.' }
+    }
+    if (typeof order.capturedPaise === 'number' && Math.round(total * 100) !== order.capturedPaise) {
+      return { error: 'The Sheet total does not match the captured Razorpay payment.' }
     }
 
     return {
       template: indiaArrival(order, deliveryCharge, total),
-      parts: [expectedArrival, String(subtotal), String(deliveryCharge), String(total)],
+      parts: [expectedArrival],
     }
   }
 
@@ -184,7 +187,8 @@ export async function handleIndiaArrival(request: Request, env: Env): Promise<Re
   if (!result.ok) return fail('Could not load that order.', 502)
   const order = result.data.order
   if (!result.data.found || order?.region !== 'india') return fail('Order not found.', 404)
-  if (['cancelled', 'delivered'].includes(order.status.trim().toLowerCase())) {
+  if (order.paymentStatus?.trim().toLowerCase() !== 'paid' || order.indiaWhatsAppConsent !== true ||
+      ['cancelled', 'delivered'].includes(order.status.trim().toLowerCase())) {
     return json({ ok: true, skipped: true })
   }
 

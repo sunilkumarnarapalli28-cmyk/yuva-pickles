@@ -59,7 +59,7 @@ export const WHATSAPP_TEMPLATE_BODIES = {
   'expected-arrival':
     'Hi {{1}}, your YUVA order {{2}} is on its way.\nItems: {{3}}\nOrder total: {{4}}\nExpected arrival: {{5}}\nTracking: {{6}}',
   'india-arrival':
-    'Hi {{1}}, here is the delivery estimate for YUVA order {{2}}.\nItems: {{3}}\nItem subtotal: {{4}}\nDelivery: {{5}}\nTotal: {{6}}\nExpected arrival: {{7}}\nThank you for ordering from YUVA Homemade Pickles.',
+    'Hi {{1}}, payment for your YUVA Homemade Pickles order {{2}} is confirmed.\n\nItems: {{3}}\nItem subtotal: {{4}}\nDelivery charge: {{5}}\nTotal paid: {{6}}\nExpected arrival: {{7}}\n\nThank you for ordering from YUVA Homemade Pickles.',
 } as const
 
 function fill(template: string, params: string[]): string {
