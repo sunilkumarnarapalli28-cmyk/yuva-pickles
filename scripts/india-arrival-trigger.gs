@@ -69,8 +69,9 @@ function onYuvaIndiaArrivalEdit(event) {
   var result = JSON.parse(response.getContentText());
   if (result.skipped) return;
 
-  var state = result.notification && result.notification.state;
-  if (['sent', 'already-sent', 'in-progress'].indexOf(state) < 0) {
+  var notification = result.notification;
+  if (!(notification && (notification.state === 'in-progress' ||
+      (notification.whatsapp && notification.whatsapp.status === 'sent')))) {
     throw new Error('India arrival notification is incomplete for ' + reference + '. Check Notification Log.');
   }
 }

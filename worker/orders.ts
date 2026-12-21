@@ -202,6 +202,7 @@ export async function handleCreateOrder(request: Request, env: Env): Promise<Res
       deliveryCharge: order.deliveryCharge,
       status: order.status,
       trackingTokenHash,
+      whatsappConsent: body.whatsappConsent === true,
     },
   })
 

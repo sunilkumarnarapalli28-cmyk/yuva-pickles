@@ -46,6 +46,7 @@ var ALIASES = {
   notes: ['internalnotes'],
   trackingTokenHash: ['websitetrackingtokenhash'],
   paymentStatus: ['paymentstatus'],
+  indiaWhatsAppConsent: ['indiawhatsappconsent'],
   razorpayTestOrder: ['razorpaytestorder'],
   razorpayTestPaymentId: ['razorpaytestpaymentid'],
   razorpayLiveEnabled: ['razorpaylivecheckout'],
@@ -66,6 +67,7 @@ var TITLES = {
   notes: 'Internal notes',
   trackingTokenHash: 'Website tracking token hash',
   paymentStatus: 'Payment status',
+  indiaWhatsAppConsent: 'India WhatsApp consent',
   razorpayTestOrder: 'Razorpay test order',
   razorpayTestPaymentId: 'Razorpay test payment ID',
   razorpayLiveEnabled: 'Razorpay live checkout',
@@ -159,7 +161,7 @@ function setupSheet() {
   var indiaCols = headerMap_(india);
   [
     'deliveryCharge', 'status', 'expectedArrival', 'trackingUrl', 'notes',
-    'paymentStatus', 'indiaTrackingTokenHash'
+    'paymentStatus', 'indiaTrackingTokenHash', 'indiaWhatsAppConsent'
   ].forEach(function (key) {
     ensureColumn_(india, indiaCols, key);
   });
@@ -238,6 +240,7 @@ function createIndiaOrder(p) {
       putText_(sheet, row, ensureColumn_(sheet, cols, 'paymentStatus'), 'Awaiting payment');
     }
     if (liveCheckout) putText_(sheet, row, ensureColumn_(sheet, cols, 'razorpayLiveEnabled'), 'Enabled');
+    if (o.whatsappConsent === true) putText_(sheet, row, ensureColumn_(sheet, cols, 'indiaWhatsAppConsent'), 'Yes');
     copyTotalFormula_(sheet, cols, row);
     SpreadsheetApp.flush();
     putText_(sheet, row, cols.reference, reference);
@@ -879,6 +882,16 @@ function orderFromValues_(vals, cols, tab, region, tz) {
   var delivery = region === 'india' ? toNumber_(cell('deliveryCharge')) : null;
   var cargo = region === 'international' ? toNumber_(cell('cargoCharge')) : null;
   var shipping = region === 'india' ? delivery : cargo;
+  var capturedPaise = null;
+  var liveRecord = region === 'india' ? cell('razorpayLivePayment') : '';
+  if (liveRecord) {
+    try {
+      var recorded = JSON.parse(String(liveRecord));
+      capturedPaise = isInt_(recorded.amount) && recorded.amount > 0 ? recorded.amount : 0;
+    } catch (err) {
+      capturedPaise = 0;
+    }
+  }
   return {
     reference: text_(cell('reference'), tz).toUpperCase(),
     region: region,
@@ -895,6 +908,9 @@ function orderFromValues_(vals, cols, tab, region, tz) {
     paymentLink: region === 'international' ? text_(cell('paymentLink'), tz) : '',
     total: shipping === null ? null : (subtotal === null ? 0 : subtotal) + shipping,
     status: text_(cell('status'), tz),
+    paymentStatus: text_(cell('paymentStatus'), tz),
+    indiaWhatsAppConsent: region === 'india' && norm_(cell('indiaWhatsAppConsent')) === 'yes',
+    capturedPaise: capturedPaise,
     expectedArrival: arrivalText_(cell('expectedArrival'), tz),
     trackingUrl: text_(cell('trackingUrl'), tz)
   };

@@ -137,6 +137,7 @@ export function CheckoutView() {
   const internationalAttemptRef = useRef<OrderAttempt | null>(null)
   const orderSubmitting = useRef(false)
   const [whatsappConsent, setWhatsappConsent] = useState(false)
+  const [indiaWhatsAppConsent, setIndiaWhatsAppConsent] = useState(false)
 
   const pin = details.postal.trim()
   const availableLines = lines.filter((line) => !line.unavailable)
@@ -289,6 +290,7 @@ export function CheckoutView() {
           note: line.note.trim(),
         })),
         deliveryService,
+        whatsappConsent: indiaWhatsAppConsent,
       }
       const attempt = await prepareOrderAttempt('india', payload, indiaAttemptRef.current)
       indiaAttemptRef.current = attempt
@@ -558,6 +560,18 @@ export function CheckoutView() {
               </address>
             </section>
 
+            {region === 'india' && (
+              <label className="flex items-start gap-2.5 rounded-xl border bg-card p-4 text-sm">
+                <input
+                  type="checkbox"
+                  checked={indiaWhatsAppConsent}
+                  disabled={submitting}
+                  onChange={(event) => setIndiaWhatsAppConsent(event.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>Send me paid order and delivery updates from YUVA on WhatsApp.</span>
+              </label>
+            )}
             {region === 'international' && (
               <section className="flex flex-col gap-3 rounded-xl border bg-card p-4" aria-labelledby="quote-next-step">
                 <div>
